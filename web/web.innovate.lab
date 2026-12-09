@@ -1,0 +1,15 @@
+server {
+    listen 80;
+    listen [::]:80;
+    server_name web.innovate.lab;
+
+    root /var/www/web.innovate.lab/html;
+    index index.html index.htm;
+
+    access_log /var/log/nginx/web_access.log;
+    error_log /var/log/nginx/web_error.log;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+}
