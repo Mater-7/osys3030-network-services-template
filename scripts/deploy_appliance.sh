@@ -9,12 +9,15 @@ readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 readonly REPO_ROOT="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 readonly BACKUP_ROOT="/var/backups/network-appliance"
 readonly NETPLAN_FILE="/etc/netplan/99-network-appliance-lan.yaml"
+readonly SSH_DROPIN="/etc/ssh/sshd_config.d/00-network-appliance.conf"
 
 WAN_IF="${WAN_IF:-ens33}"
 LAN_IF="${LAN_IF:-ens37}"
 LAN_SUBNET="${LAN_SUBNET:-10.115.0.0/24}"
 LAN_ADDRESS="${LAN_ADDRESS:-10.115.0.250/24}"
 SSH_PORT="${SSH_PORT:-2222}"
+# Set SSH_ALLOWED_FROM to a management IP/CIDR to restrict SSH ingress.
+SSH_ALLOWED_FROM="${SSH_ALLOWED_FROM:-any}"
 ASSUME_YES=0
 
 usage() {
@@ -22,9 +25,9 @@ usage() {
 Usage: sudo ./scripts/deploy_appliance.sh [--yes]
 
 Deploys SSH, BIND9, Kea DHCPv4, Nginx web vhosts, and UFW/NAT configuration.
-Environment overrides: WAN_IF, LAN_IF, LAN_SUBNET, LAN_ADDRESS, SSH_PORT.
-The script configures the LAN address with Netplan and leaves WAN Netplan settings
-untouched. Storage/LVM, SSSD, WireGuard and observability examples are not enabled:
+Environment overrides: WAN_IF, LAN_IF, LAN_SUBNET, LAN_ADDRESS, SSH_PORT,
+SSH_ALLOWED_FROM (default: any source on WAN; preferably set a management CIDR).
+Storage/LVM, SSSD, WireGuard and observability examples are not enabled because
 they require environment-specific credentials, devices, secrets or policy review.
 USAGE
 }
@@ -47,6 +50,15 @@ valid_token "$LAN_IF" || die "Invalid LAN_IF: $LAN_IF"
 [[ $LAN_SUBNET =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]] || die "Invalid LAN_SUBNET: $LAN_SUBNET"
 [[ $LAN_ADDRESS =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]] || die "Invalid LAN_ADDRESS: $LAN_ADDRESS"
 [[ $SSH_PORT =~ ^[0-9]+$ ]] && ((SSH_PORT >= 1 && SSH_PORT <= 65535)) || die "Invalid SSH_PORT: $SSH_PORT"
+if [[ $SSH_ALLOWED_FROM != any ]]; then
+  python3 - "$SSH_ALLOWED_FROM" <<'PY' || die 'SSH_ALLOWED_FROM must be a valid IPv4/IPv6 address or CIDR, or any.'
+import ipaddress, sys
+try:
+    ipaddress.ip_network(sys.argv[1], strict=False)
+except ValueError:
+    raise SystemExit(1)
+PY
+fi
 
 DNS_ADDRESS="${LAN_ADDRESS%/*}"
 read -r POOL_START POOL_END < <(python3 - "$LAN_ADDRESS" "$LAN_SUBNET" <<'PY'
@@ -88,7 +100,7 @@ done
 
 cat <<WARNING
 This installs/replaces SSH, BIND9, Kea DHCPv4, Nginx vhosts, and UFW/NAT settings.
-Keep console/out-of-band access available. SSH TCP/$SSH_PORT on $WAN_IF.
+Keep console/out-of-band access available. SSH TCP/$SSH_PORT on $WAN_IF, source: $SSH_ALLOWED_FROM.
 LAN: $LAN_ADDRESS on $LAN_IF; subnet: $LAN_SUBNET; DHCP pool: $POOL_START-$POOL_END.
 WAN Netplan configuration is left unchanged. Backups will be stored under $BACKUP_ROOT.
 WARNING
@@ -113,9 +125,10 @@ backup_file() {
   fi
 }
 for target in \
-  /etc/ssh/sshd_config /etc/bind/named.conf.options /etc/bind/named.conf.local \
-  /etc/bind/db.innovate.lab /etc/kea/kea-dhcp4.conf /etc/ufw/before.rules \
-  /etc/default/ufw /etc/sysctl.d/99-appliance-forwarding.conf "$NETPLAN_FILE" \
+  /etc/ssh/sshd_config /etc/ssh/sshd_config.d/00-network-appliance.conf \
+  /etc/bind/named.conf.options /etc/bind/named.conf.local /etc/bind/db.innovate.lab \
+  /etc/kea/kea-dhcp4.conf /etc/ufw/before.rules /etc/default/ufw \
+  /etc/sysctl.d/99-appliance-forwarding.conf "$NETPLAN_FILE" \
   /etc/nginx/sites-available/web.innovate.lab /etc/nginx/sites-available/app.innovate.lab; do
   backup_file "$target"
 done
@@ -133,28 +146,50 @@ else die 'Kea service group (_kea or kea) was not created.'; fi
 
 install -d -o root -g bind -m 0750 /etc/bind /etc/bind/zones
 install -d -o root -g "$kea_group" -m 0750 /etc/kea
-install -d -o root -g root -m 0755 /etc/ssh /etc/ufw /etc/sysctl.d /etc/netplan
+install -d -o root -g root -m 0755 /etc/ssh /etc/ssh/sshd_config.d /etc/ufw /etc/sysctl.d /etc/netplan
 install -d -o www-data -g www-data -m 0755 /var/www/web.innovate.lab/html /var/www/app.innovate.lab/html
 
 tmpdir="$(mktemp -d)"
 trap 'rm -rf -- "$tmpdir"' EXIT
 install -m 0600 "$REPO_ROOT/hardening/sshd_config" "$tmpdir/sshd_config"
-install -m 0640 "$REPO_ROOT/dns/named.conf.options" "$tmpdir/named.conf.options"
 install -m 0640 "$REPO_ROOT/dns/named.conf.local" "$tmpdir/named.conf.local"
 install -m 0640 "$REPO_ROOT/dns/db.innovate.lab" "$tmpdir/db.innovate.lab"
 install -m 0640 "$REPO_ROOT/dhcp/kea-dhcp4.conf" "$tmpdir/kea-dhcp4.conf"
 install -m 0640 "$REPO_ROOT/fw/before.rules" "$tmpdir/before.rules"
 
-sed -i -E "s/^[[:space:]]*Port[[:space:]]+[0-9]+/Port $SSH_PORT/" "$tmpdir/sshd_config"
-sed -i -E "s/\"interfaces\"[[:space:]]*:[[:space:]]*\[[^]]*\]/\"interfaces\": [ \"$LAN_IF\" ]/" "$tmpdir/kea-dhcp4.conf"
-sed -i -E "s/\"subnet\"[[:space:]]*:[[:space:]]*\"[^\"]+\"/\"subnet\": \"$LAN_SUBNET\"/" "$tmpdir/kea-dhcp4.conf"
-sed -i -E "s/\"pool\"[[:space:]]*:[[:space:]]*\"[^\"]+\"/\"pool\": \"$POOL_START - $POOL_END\"/" "$tmpdir/kea-dhcp4.conf"
-# Normalize DHCP options: point clients only at this appliance's DNS and send the DNS suffix.
+# A first-sorted sshd drop-in overrides distro/cloud-init settings consistently.
+cat > "$tmpdir/00-network-appliance.conf" <<SSH
+Port $SSH_PORT
+AddressFamily inet
+PermitRootLogin no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+X11Forwarding no
+SSH
+
+# Restrict recursive DNS to loopback and the appliance LAN; do not create an open resolver.
+cat > "$tmpdir/named.conf.options" <<BIND
+options {
+    directory "/var/cache/bind";
+    listen-on { 127.0.0.1; $DNS_ADDRESS; };
+    listen-on-v6 { none; };
+    allow-query { localhost; $LAN_SUBNET; };
+    recursion yes;
+    allow-recursion { localhost; $LAN_SUBNET; };
+    allow-query-cache { localhost; $LAN_SUBNET; };
+    forwarders { 1.1.1.1; 8.8.8.8; };
+};
+BIND
+
+sed -i -E 's/"interfaces"[[:space:]]*:[[:space:]]*\[[^]]*\]/"interfaces": [ "'"$LAN_IF"'" ]/' "$tmpdir/kea-dhcp4.conf"
+sed -i -E 's/"subnet"[[:space:]]*:[[:space:]]*"[^"]+"/"subnet": "'"$LAN_SUBNET"'"/' "$tmpdir/kea-dhcp4.conf"
+sed -i -E 's/"pool"[[:space:]]*:[[:space:]]*"[^"]+"/"pool": "'"$POOL_START' - '$POOL_END'"/' "$tmpdir/kea-dhcp4.conf"
+# Use one appliance DNS address and the actual DNS search suffix for clients.
+sed -i 's/10\.115\.0\.250, 1\.1\.1\.1/'"$DNS_ADDRESS"'/g; s/10\.115\.0\.250/'"$DNS_ADDRESS"'/g' "$tmpdir/kea-dhcp4.conf"
 sed -i -E '/"code"[[:space:]]*:[[:space:]]*15,/,/}/ s/"data"[[:space:]]*:[[:space:]]*"[^"]*"/"data": "innovate.lab"/' "$tmpdir/kea-dhcp4.conf"
-sed -i 's/10\.115\.0\.250, 1\.1\.1\.1/'"$DNS_ADDRESS"'/' "$tmpdir/kea-dhcp4.conf"
-sed -i 's/10\.115\.0\.250/'"$DNS_ADDRESS"'/g' "$tmpdir/kea-dhcp4.conf"
 sed -i -E "s#-s[[:space:]]+[0-9.]+/[0-9]+[[:space:]]+-o[[:space:]]+[[:alnum:]_.:-]+#-s $LAN_SUBNET -o $WAN_IF#" "$tmpdir/before.rules"
-# Internal A records must resolve to the LAN-facing address, not a stale lab WAN IP.
+# The old zone points ns1 and its aliases at a stale WAN IP and ::1. Use the LAN IP.
 sed -i -E "s/(IN[[:space:]]+A[[:space:]]+)[0-9.]+/\\1$DNS_ADDRESS/" "$tmpdir/db.innovate.lab"
 sed -i -E '/^[[:space:]]*ns1[[:space:]]+IN[[:space:]]+AAAA[[:space:]]/d' "$tmpdir/db.innovate.lab"
 sed -i -E "s/^[[:space:]]*[0-9]+[[:space:]]*;[[:space:]]*Serial/                              $(date -u +%Y%m%d%H) ; Serial/" "$tmpdir/db.innovate.lab"
@@ -169,8 +204,7 @@ network:
         - $LAN_ADDRESS
 NETPLAN
 
-# The checked-in app vhost references a workstation home directory. Rewrite it to
-# a service-owned web root and standard Nginx log paths for a deployable appliance.
+# Use service-owned web roots rather than the non-portable workstation home path.
 sed -E \
   -e 's#root[[:space:]]+/home/[^/]+/app\.innovate\.lab/html;#root /var/www/app.innovate.lab/html;#' \
   -e 's#access_log[[:space:]]+/home/[^;]+;#access_log /var/log/nginx/app_access.log;#' \
@@ -179,6 +213,7 @@ sed -E \
 install -m 0644 "$REPO_ROOT/web/web.innovate.lab" "$tmpdir/web.innovate.lab"
 
 install -o root -g root -m 0600 "$tmpdir/sshd_config" /etc/ssh/sshd_config
+install -o root -g root -m 0600 "$tmpdir/00-network-appliance.conf" "$SSH_DROPIN"
 install -o root -g bind -m 0640 "$tmpdir/named.conf.options" /etc/bind/named.conf.options
 install -o root -g bind -m 0640 "$tmpdir/named.conf.local" /etc/bind/named.conf.local
 install -o bind -g bind -m 0640 "$tmpdir/db.innovate.lab" /etc/bind/db.innovate.lab
@@ -190,7 +225,7 @@ install -o root -g root -m 0644 "$tmpdir/app.innovate.lab" /etc/nginx/sites-avai
 ln -sfn /etc/nginx/sites-available/web.innovate.lab /etc/nginx/sites-enabled/web.innovate.lab
 ln -sfn /etc/nginx/sites-available/app.innovate.lab /etc/nginx/sites-enabled/app.innovate.lab
 
-cat > /etc/sysctl.d/99-appliance-forwarding.conf <<'SYSCTL'
+cat > /etc/sysctl.d/99-appliance-forwarding.conf <<SYSCTL
 net.ipv4.ip_forward=1
 SYSCTL
 chown root:root /etc/sysctl.d/99-appliance-forwarding.conf
@@ -199,6 +234,7 @@ chmod 0644 /etc/sysctl.d/99-appliance-forwarding.conf
 log 'Validating Netplan, SSH, BIND, Kea, firewall, and Nginx configurations.'
 netplan generate
 /usr/sbin/sshd -t -f /etc/ssh/sshd_config
+/usr/sbin/sshd -t
 named-checkconf -z
 named-checkzone innovate.lab /etc/bind/db.innovate.lab
 kea-dhcp4 -t /etc/kea/kea-dhcp4.conf
@@ -207,15 +243,22 @@ nginx -t
 
 netplan apply
 sysctl --system >/dev/null
+
+# Set routed policy and explicit service allowlist before turning the firewall on.
 ufw default deny incoming
 ufw default allow outgoing
 ufw default allow routed
-ufw allow in on "$WAN_IF" to any port "$SSH_PORT" proto tcp comment 'SSH Admin'
-ufw allow in on "$LAN_IF" to any port 53 comment 'BIND9 DNS'
+if [[ $SSH_ALLOWED_FROM == any ]]; then
+  ufw allow in on "$WAN_IF" to any port "$SSH_PORT" proto tcp comment 'SSH Admin'
+else
+  ufw allow in on "$WAN_IF" from "$SSH_ALLOWED_FROM" to any port "$SSH_PORT" proto tcp comment 'SSH Admin'
+fi
+ufw allow in on "$LAN_IF" to any port 53 comment 'BIND9 DNS TCP UDP'
 ufw allow in on "$LAN_IF" to any port 67 proto udp comment 'Kea DHCPv4'
 ufw allow in on "$LAN_IF" to any port 80 proto tcp comment 'Nginx web'
 ufw allow in on "$LAN_IF" to any port 8080 proto tcp comment 'Nginx app'
 
+# Disable socket activation so sshd uses the configured service port.
 if systemctl list-unit-files ssh.socket --no-legend 2>/dev/null | grep -q '^ssh\.socket'; then
   systemctl disable --now ssh.socket || true
 fi
@@ -229,8 +272,9 @@ systemctl enable --now nginx
 systemctl reload nginx
 ufw --force enable
 
-log 'Deployment complete.'
+log 'Deployment complete; UFW is enabled.'
 log "LAN: $LAN_ADDRESS on $LAN_IF; DHCP pool: $POOL_START-$POOL_END"
-log "SSH: TCP/$SSH_PORT on $WAN_IF; web: TCP/80 and TCP/8080 on $LAN_IF"
+log "SSH: TCP/$SSH_PORT on $WAN_IF; source: $SSH_ALLOWED_FROM"
+log "DNS ns1.innovate.lab: $DNS_ADDRESS; web ports: TCP/80 and TCP/8080"
 log "Backup: $backup_dir"
 log 'Run sudo scripts/verify_appliance.sh'

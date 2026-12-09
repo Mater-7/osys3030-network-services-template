@@ -1,3 +1,16 @@
 options {
-	directory "/var/cache/bind";
+    directory "/var/cache/bind";
+
+    // Replace the example LAN values to match the server's internal interface.
+    listen-on { 127.0.0.1; 10.115.0.250; };
+    listen-on-v6 { none; };
+
+    // Do not operate as an open resolver: permit queries and recursion only
+    // from loopback and the trusted internal network.
+    allow-query { localhost; 10.115.0.0/24; };
+    recursion yes;
+    allow-recursion { localhost; 10.115.0.0/24; };
+    allow-query-cache { localhost; 10.115.0.0/24; };
+
+    forwarders { 1.1.1.1; 8.8.8.8; };
 };

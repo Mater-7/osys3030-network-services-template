@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Read-only health checks for the appliance services deployed by deploy_appliance.sh.
+# Read-only health checks for appliance services configured by deploy_appliance.sh.
 set -uo pipefail
 WAN_IF="${WAN_IF:-ens33}"
 LAN_IF="${LAN_IF:-ens37}"
@@ -25,7 +25,7 @@ check_root() { [[ ${EUID:-$(id -u)} -eq 0 ]]; }
 check_service() { systemctl is-active --quiet "$1"; }
 check_named_config() { command -v named-checkconf >/dev/null && named-checkconf -z /etc/bind/named.conf; }
 check_kea_config() { command -v kea-dhcp4 >/dev/null && kea-dhcp4 -t /etc/kea/kea-dhcp4.conf; }
-check_ssh_config() { command -v sshd >/dev/null && sshd -t -f /etc/ssh/sshd_config; }
+check_ssh_config() { command -v sshd >/dev/null && sshd -t; }
 check_nginx_config() { command -v nginx >/dev/null && nginx -t; }
 listening() {
   local protocol="$1" port="$2"
@@ -51,6 +51,7 @@ dns_resolves_expected_address() {
 }
 ipv4_forwarding_enabled() { [[ $(sysctl -n net.ipv4.ip_forward 2>/dev/null) == 1 ]]; }
 lan_address_present() { ip -4 -o addr show dev "$LAN_IF" | grep -Fq "${LAN_ADDRESS%/*}/"; }
+ssh_effective_port_matches() { sshd -T | awk -v p="$SSH_PORT" '$1=="port" && $2==p {found=1} END{exit !found}'; }
 
 printf '%s\n' '============================================================' '  Network Appliance Health & Verification' '============================================================'
 check 'Verification settings are valid' valid_settings
@@ -71,7 +72,8 @@ check 'DHCP listening on UDP port 67' listening udp 67
 
 printf '\n%s\n' '--- OpenSSH ---'
 check 'OpenSSH service is active' check_service ssh
-check 'OpenSSH configuration syntax' check_ssh_config
+check 'OpenSSH effective configuration syntax' check_ssh_config
+check "OpenSSH effective port is ${SSH_PORT}" ssh_effective_port_matches
 check "SSH listening on TCP port ${SSH_PORT}" listening tcp "$SSH_PORT"
 
 printf '\n%s\n' '--- Nginx web services ---'
