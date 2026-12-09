@@ -1,0 +1,15 @@
+server {
+    listen 8080;
+    listen [::]:8080;
+    server_name app.innovate.lab;
+
+    root /home/carter/app.innovate.lab/html;
+    index index.html index.htm;
+
+    access_log /home/carter/app.innovate.logs/access.log;
+    error_log /home/carter/app.innovate.logs/error.log;
+
+    location / {
+        try_files $uri $uri/ =404;
+    }
+}
