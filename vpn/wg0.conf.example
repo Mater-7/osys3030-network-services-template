@@ -1,14 +1,8 @@
-# WireGuard interface template for wg0.
-# This file is sanitized: do not replace placeholders with real private keys
-# in this repository. Provision private keys locally with restrictive permissions.
 [Interface]
-Address = 10.10.0.1/24
+Address = 10.100.0.1/24
 ListenPort = 51820
-PrivateKey = REDACTED_DO_NOT_COMMIT_PRIVATE_KEY
+PrivateKey = [REDACTED]
 
 [Peer]
-# Replace with the peer's public key and allowed tunnel addresses.
-PublicKey = REPLACE_WITH_PEER_PUBLIC_KEY
-AllowedIPs = 10.10.0.2/32
-# Endpoint = peer.example.invalid:51820
-# PersistentKeepalive = 25
+PublicKey = [REDACTED]
+AllowedIPs = 10.100.0.2/32
