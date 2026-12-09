@@ -1,0 +1,17 @@
+# Example SSSD configuration for an AD domain. Replace all example values.
+# Store the deployed file as /etc/sssd/sssd.conf and set mode 0600.
+[sssd]
+services = nss, pam
+config_file_version = 2
+domains = example.invalid
+
+[domain/example.invalid]
+id_provider = ad
+auth_provider = ad
+access_provider = ad
+ad_domain = example.invalid
+krb5_realm = EXAMPLE.INVALID
+use_fully_qualified_names = True
+fallback_homedir = /home/%u
+
+# Do not put passwords or other secrets in this template or in version control.

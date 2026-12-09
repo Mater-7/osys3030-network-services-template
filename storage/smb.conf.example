@@ -1,0 +1,15 @@
+# Example Samba share configuration; merge into smb.conf after adapting it.
+[global]
+    workgroup = EXAMPLE
+    server role = standalone server
+    security = user
+    map to guest = never
+
+[shares]
+    path = /srv/shares
+    browseable = yes
+    read only = no
+    guest ok = no
+    valid users = @REPLACE_WITH_ALLOWED_GROUP
+    create mask = 0660
+    directory mask = 0770

@@ -1,0 +1,12 @@
+# Example SNMP daemon configuration. Replace placeholders before deployment.
+# Restrict access to the management subnet and use SNMPv3 authPriv only.
+agentAddress udp:161
+
+# Replace COMMUNITY_USER, AUTH_PROTOCOL, AUTH_SECRET, PRIV_PROTOCOL, and PRIV_SECRET.
+# Use a unique user and securely provisioned credentials; never commit live secrets.
+createUser COMMUNITY_USER AUTH_PROTOCOL AUTH_SECRET PRIV_PROTOCOL PRIV_SECRET
+rouser COMMUNITY_USER priv
+
+# Example access restriction; replace with your monitoring subnet.
+# Depending on the distribution's snmpd packaging, configure the allowed
+# source subnet in its service defaults or firewall as well.
