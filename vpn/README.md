@@ -1,6 +1,6 @@
 # WireGuard notes
 
-`wg0.conf.example` is a sanitized template. The private key is explicitly redacted; never put a real private key, preshared key, or other secret in version control.
+`wg0.conf` is a sanitized template. The private key is explicitly redacted; never put a real private key, preshared key, or other secret in version control.
 
 ## Deployment
 
