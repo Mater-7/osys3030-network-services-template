@@ -1,27 +1,21 @@
 #!/usr/bin/env bash
-# Read-only health checks for the deployed network appliance.
+# Read-only health checks for the appliance services deployed by deploy_appliance.sh.
 set -uo pipefail
-
 WAN_IF="${WAN_IF:-ens33}"
 LAN_IF="${LAN_IF:-ens37}"
 LAN_SUBNET="${LAN_SUBNET:-10.115.0.0/24}"
 LAN_ADDRESS="${LAN_ADDRESS:-10.115.0.250/24}"
 SSH_PORT="${SSH_PORT:-2222}"
 DNS_NAME="${DNS_NAME:-ns1.innovate.lab}"
-
+DNS_ADDRESS="${LAN_ADDRESS%/*}"
 PASS_COLOR=''; FAIL_COLOR=''; RESET_COLOR=''
-if [[ -t 1 ]]; then
-  PASS_COLOR=$'\033[0;32m'; FAIL_COLOR=$'\033[0;31m'; RESET_COLOR=$'\033[0m'
-fi
+if [[ -t 1 ]]; then PASS_COLOR=$'\033[0;32m'; FAIL_COLOR=$'\033[0;31m'; RESET_COLOR=$'\033[0m'; fi
 FAIL_COUNT=0
-
 pass() { printf '  %-58s [ %sPASS%s ]\n' "$1" "$PASS_COLOR" "$RESET_COLOR"; }
 fail() { printf '  %-58s [ %sFAIL%s ]\n' "$1" "$FAIL_COLOR" "$RESET_COLOR"; ((FAIL_COUNT+=1)); }
 check() { local description="$1"; shift; if "$@" >/dev/null 2>&1; then pass "$description"; else fail "$description"; fi; }
-
 valid_settings() {
-  [[ $WAN_IF =~ ^[[:alnum:]_.:-]+$ && $LAN_IF =~ ^[[:alnum:]_.:-]+$ ]] || return 1
-  [[ $WAN_IF != "$LAN_IF" ]] || return 1
+  [[ $WAN_IF =~ ^[[:alnum:]_.:-]+$ && $LAN_IF =~ ^[[:alnum:]_.:-]+$ && $WAN_IF != "$LAN_IF" ]] || return 1
   [[ $LAN_SUBNET =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]] || return 1
   [[ $LAN_ADDRESS =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]] || return 1
   [[ $SSH_PORT =~ ^[0-9]+$ ]] && ((SSH_PORT >= 1 && SSH_PORT <= 65535)) || return 1
@@ -32,50 +26,43 @@ check_service() { systemctl is-active --quiet "$1"; }
 check_named_config() { command -v named-checkconf >/dev/null && named-checkconf -z /etc/bind/named.conf; }
 check_kea_config() { command -v kea-dhcp4 >/dev/null && kea-dhcp4 -t /etc/kea/kea-dhcp4.conf; }
 check_ssh_config() { command -v sshd >/dev/null && sshd -t -f /etc/ssh/sshd_config; }
-
+check_nginx_config() { command -v nginx >/dev/null && nginx -t; }
 listening() {
   local protocol="$1" port="$2"
   command -v ss >/dev/null || return 1
   if [[ $protocol == udp ]]; then
-    ss -H -lun | awk -v p="$port" '{address=$4; sub(/^.*:/,"",address); if(address==p) found=1} END{exit !found}'
+    ss -H -lun | awk -v p="$port" '{a=$4; sub(/^.*:/,"",a); if(a==p) found=1} END{exit !found}'
   else
-    ss -H -ltn | awk -v p="$port" '{address=$4; sub(/^.*:/,"",address); if(address==p) found=1} END{exit !found}'
+    ss -H -ltn | awk -v p="$port" '{a=$4; sub(/^.*:/,"",a); if(a==p) found=1} END{exit !found}'
   fi
 }
 ufw_active() { command -v ufw >/dev/null && ufw status | grep -q '^Status: active$'; }
 ufw_rule_present() {
   local port="$1" protocol="$2" iface="$3" expected
   expected="${port}${protocol:+/$protocol} on ${iface}"
-  ufw status | awk -v expected="$expected" '
-    index($0, expected) == 1 {
-      remainder=substr($0,length(expected)+1)
-      if(remainder ~ /^[[:space:]]+ALLOW([[:space:]]|$)/) found=1
-    }
-    END{exit !found}'
+  ufw status | awk -v expected="$expected" 'index($0,expected)==1 {r=substr($0,length(expected)+1); if(r~/^[[:space:]]+ALLOW([[:space:]]|$)/) found=1} END{exit !found}'
 }
-nat_masquerade_present() {
-  command -v iptables >/dev/null || return 1
-  iptables -t nat -C POSTROUTING -s "$LAN_SUBNET" -o "$WAN_IF" -j MASQUERADE
-}
-dns_resolves_locally() {
+nat_masquerade_present() { command -v iptables >/dev/null && iptables -t nat -C POSTROUTING -s "$LAN_SUBNET" -o "$WAN_IF" -j MASQUERADE; }
+dns_resolves_expected_address() {
   command -v dig >/dev/null || return 1
   local answer
   answer="$(dig +time=2 +tries=1 @127.0.0.1 "$DNS_NAME" A +short)" || return 1
-  [[ $answer =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]
+  grep -Fxq "$DNS_ADDRESS" <<< "$answer"
 }
 ipv4_forwarding_enabled() { [[ $(sysctl -n net.ipv4.ip_forward 2>/dev/null) == 1 ]]; }
-lan_address_present() { ip -4 -o addr show dev "$LAN_IF" | grep -q "${LAN_ADDRESS%/*}/"; }
+lan_address_present() { ip -4 -o addr show dev "$LAN_IF" | grep -Fq "${LAN_ADDRESS%/*}/"; }
 
 printf '%s\n' '============================================================' '  Network Appliance Health & Verification' '============================================================'
 check 'Verification settings are valid' valid_settings
-if ! valid_settings; then printf '  Check WAN_IF, LAN_IF, LAN_SUBNET, LAN_ADDRESS, SSH_PORT, DNS_NAME.\n'; exit 2; fi
+if ! valid_settings; then printf '  Check WAN_IF, LAN_IF, LAN_SUBNET, LAN_ADDRESS, SSH_PORT, and DNS_NAME.\n'; exit 2; fi
 check 'Run as root (required for firewall/NAT checks)' check_root
 
 printf '\n%s\n' '--- BIND9 DNS ---'
 check 'BIND9 service is active' check_service named
-check 'BIND configuration syntax and zones' check_named_config
-check 'DNS listening on UDP/TCP port 53' listening udp 53
-check "Local DNS resolves ${DNS_NAME}" dns_resolves_locally
+check 'BIND configuration and zone syntax' check_named_config
+check 'DNS listening on UDP port 53' listening udp 53
+check 'DNS listening on TCP port 53' listening tcp 53
+check "${DNS_NAME} resolves to ${DNS_ADDRESS}" dns_resolves_expected_address
 
 printf '\n%s\n' '--- Kea DHCPv4 ---'
 check 'Kea DHCPv4 service is active' check_service kea-dhcp4-server
@@ -87,18 +74,24 @@ check 'OpenSSH service is active' check_service ssh
 check 'OpenSSH configuration syntax' check_ssh_config
 check "SSH listening on TCP port ${SSH_PORT}" listening tcp "$SSH_PORT"
 
+printf '\n%s\n' '--- Nginx web services ---'
+check 'Nginx service is active' check_service nginx
+check 'Nginx configuration syntax' check_nginx_config
+check 'Nginx web vhost listening on TCP port 80' listening tcp 80
+check 'Nginx app vhost listening on TCP port 8080' listening tcp 8080
+
 printf '\n%s\n' '--- Firewall & Routing ---'
 check 'LAN address is configured' lan_address_present
 check 'UFW firewall is active' ufw_active
 check "UFW allows SSH TCP/${SSH_PORT} on ${WAN_IF}" ufw_rule_present "$SSH_PORT" tcp "$WAN_IF"
 check "UFW allows DNS port 53 on ${LAN_IF}" ufw_rule_present 53 '' "$LAN_IF"
 check "UFW allows DHCP UDP/67 on ${LAN_IF}" ufw_rule_present 67 udp "$LAN_IF"
+check "UFW allows HTTP TCP/80 on ${LAN_IF}" ufw_rule_present 80 tcp "$LAN_IF"
+check "UFW allows app TCP/8080 on ${LAN_IF}" ufw_rule_present 8080 tcp "$LAN_IF"
 check 'IPv4 packet forwarding is enabled' ipv4_forwarding_enabled
 check "iptables NAT MASQUERADE for ${LAN_SUBNET} via ${WAN_IF}" nat_masquerade_present
 
 printf '%s\n' '============================================================'
-if ((FAIL_COUNT == 0)); then
-  printf '  %sAll appliance health checks passed.%s\n' "$PASS_COLOR" "$RESET_COLOR"; exit 0
-fi
+if ((FAIL_COUNT == 0)); then printf '  %sAll appliance health checks passed.%s\n' "$PASS_COLOR" "$RESET_COLOR"; exit 0; fi
 printf '  %s%d check(s) failed; review the appliance configuration.%s\n' "$FAIL_COLOR" "$FAIL_COUNT" "$RESET_COLOR"
 exit 1
