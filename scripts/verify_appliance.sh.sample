@@ -1,32 +1,4 @@
 #!/usr/bin/env bash
-# OSYS3030 sample verification — use verify_appliance.sh for the complete suite.
-set -uo pipefail
-
-WAN_IF="${WAN_IF:-ens33}"
-LAN_IF="${LAN_IF:-ens37}"
-LAN_SUBNET="${LAN_SUBNET:-10.115.0.0/24}"
-SSH_PORT="${SSH_PORT:-2222}"
-FAIL_COUNT=0
-
-check() {
-  local label="$1"; shift
-  if "$@" >/dev/null 2>&1; then printf '  %-55s [ PASS ]\n' "$label";
-  else printf '  %-55s [ FAIL ]\n' "$label"; ((FAIL_COUNT+=1)); fi
-}
-
-check 'BIND9 service is active' systemctl is-active --quiet named
-check 'BIND9 configuration is valid' named-checkconf -z
-check 'DNS TCP/UDP port 53 is listening' sh -c 'ss -H -lun | grep -q ":53 "; ss -H -ltn | grep -q ":53 "'
-check 'Local DNS resolves ns1.innovate.lab' sh -c 'dig @127.0.0.1 +time=2 ns1.innovate.lab A +short | grep -Eq "^[0-9]+(\.[0-9]+){3}$"'
-check 'Kea DHCPv4 service is active' systemctl is-active --quiet kea-dhcp4-server
-check 'Kea configuration is valid' kea-dhcp4 -t /etc/kea/kea-dhcp4.conf
-check 'DHCP UDP port 67 is listening' sh -c 'ss -H -lun | grep -q ":67 "'
-check 'OpenSSH service is active' systemctl is-active --quiet ssh
-check 'OpenSSH configuration is valid' sshd -t -f /etc/ssh/sshd_config
-check "SSH TCP port $SSH_PORT is listening" sh -c 'ss -H -ltn | grep -q "\:'"$SSH_PORT"' "'
-check 'UFW is active' ufw status | grep -q '^Status: active$'
-check 'IPv4 forwarding is enabled' test "$(sysctl -n net.ipv4.ip_forward)" = 1
-check 'NAT MASQUERADE is present' iptables -t nat -C POSTROUTING -s "$LAN_SUBNET" -o "$WAN_IF" -j MASQUERADE
-
-if ((FAIL_COUNT == 0)); then echo 'All appliance health checks passed.'; exit 0; fi
-echo "$FAIL_COUNT check(s) failed." >&2; exit 1
+# Compatibility wrapper: run the maintained verification script in the repository root.
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+exec "$SCRIPT_DIR/verify_appliance.sh" "$@"
