@@ -1,3 +1,0 @@
-# Example /etc/fstab entry. Replace the UUID with the filesystem UUID from your host.
-# <source>                                  <mountpoint>  <type>  <options>        <dump> <pass>
-UUID=REPLACE_WITH_FILESYSTEM_UUID            /srv/shares   ext4    defaults         0      2

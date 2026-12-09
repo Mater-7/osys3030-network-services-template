@@ -1,0 +1,3 @@
+# <source>                                  <mountpoint>  <type>  <options>        <dump> <pass>
+/dev/vg_storage/lv_public       /srv/storage/public       ext4    defaults    0  2
+/dev/vg_storage/lv_engineering  /srv/storage/engineering  ext4    defaults    0  2
