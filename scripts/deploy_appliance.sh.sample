@@ -1,54 +1,63 @@
-#!/bin/bash
-# ==============================================================================
-# OSYS3030 - Network Appliance Automated Deployment Script (Sample)
-# Deploys configurations for SSH, BIND9, Kea DHCPv4, and UFW NAT Masquerade
-# ==============================================================================
-set -euo pipefail
+#!/usr/bin/env bash
+# OSYS3030 sample deployment — use deploy_appliance.sh for the supported deployment.
+set -Eeuo pipefail
 
-# Ensure script is run as root
-if [ "$EUID" -ne 0 ]; then
-  echo "Error: This script must be run as root (use sudo)." >&2
-  exit 1
-fi
+WAN_IF="${WAN_IF:-ens33}"
+LAN_IF="${LAN_IF:-ens37}"
+LAN_SUBNET="${LAN_SUBNET:-10.115.0.0/24}"
+LAN_ADDRESS="${LAN_ADDRESS:-10.115.0.250/24}"
+SSH_PORT="${SSH_PORT:-2222}"
 
-echo "=== Starting Appliance Deployment ==="
+[[ $EUID -eq 0 ]] || { echo 'Run as root (sudo).' >&2; exit 1; }
+apt-get update
+apt-get install -y openssh-server bind9 bind9-utils dnsutils kea-dhcp4-server ufw iptables netplan.io
 
-# Step 1: Install Core Packages
-echo "--> Installing packages..."
-apt update -y
-apt install -y bind9 bind9utils dnsutils kea-dhcp4-server ufw iptables
+install -d -o root -g bind -m 0750 /etc/bind/zones
+install -m 0640 dns/named.conf.options /etc/bind/named.conf.options
+install -m 0640 dns/named.conf.local /etc/bind/named.conf.local
+install -m 0640 dns/db.innovate.lab /etc/bind/db.innovate.lab
+install -m 0640 dhcp/kea-dhcp4.conf /etc/kea/kea-dhcp4.conf
+install -m 0600 hardening/sshd_config /etc/ssh/sshd_config
+sed -i -E "s/Port[[:space:]]+[0-9]+/Port $SSH_PORT/" /etc/ssh/sshd_config
+sed -i -E "s/\"interfaces\"[[:space:]]*:[[:space:]]*\[[^]]*\]/\"interfaces\": [ \"$LAN_IF\" ]/" /etc/kea/kea-dhcp4.conf
 
-# Step 2: Deploy BIND9 Configurations
-echo "--> Configuring BIND9 DNS..."
-mkdir -p /etc/bind/zones
-if [ -f "dns/named.conf.options" ]; then cp dns/named.conf.options /etc/bind/named.conf.options; fi
-if [ -f "dns/named.conf.local" ]; then cp dns/named.conf.local /etc/bind/named.conf.local; fi
-if [ -f "dns/db.innovate.lab" ]; then cp dns/db.innovate.lab /etc/bind/zones/; fi
-chown -R bind:bind /etc/bind/zones || true
-named-checkconf
+sed -E "s#-s[[:space:]]+[0-9.]+/[0-9]+[[:space:]]+-o[[:space:]]+[[:alnum:]_.:-]+#-s $LAN_SUBNET -o $WAN_IF#" fw/before.rules >/etc/ufw/before.rules
 
-# Step 3: Deploy Kea DHCPv4 Configuration
-echo "--> Configuring Kea DHCPv4..."
-if [ -f "dhcp/kea-dhcp4.conf" ]; then cp dhcp/kea-dhcp4.conf /etc/kea/kea-dhcp4.conf; fi
+cat >/etc/netplan/99-network-appliance-lan.yaml <<EOF
+network:
+  version: 2
+  ethernets:
+    "$LAN_IF":
+      dhcp4: false
+      addresses:
+        - $LAN_ADDRESS
+EOF
+
+/usr/sbin/sshd -t -f /etc/ssh/sshd_config
+named-checkconf -z
+named-checkzone innovate.lab /etc/bind/db.innovate.lab
 kea-dhcp4 -t /etc/kea/kea-dhcp4.conf
+netplan generate
+netplan apply
 
-# Step 4: Configure Kernel Packet Forwarding & UFW NAT
-echo "--> Enabling IPv4 Forwarding..."
-sysctl -w net.ipv4.ip_forward=1
-sed -i 's/#net.ipv4.ip_forward=1/net.ipv4.ip_forward=1/' /etc/sysctl.conf || true
+cat >/etc/sysctl.d/99-appliance-forwarding.conf <<'EOF'
+net.ipv4.ip_forward=1
+EOF
+sysctl --system >/dev/null
 
-echo "--> Configuring UFW Firewall..."
 ufw default deny incoming
 ufw default allow outgoing
 ufw default allow routed
-ufw allow in on ens18 to any port 22 proto tcp comment 'SSH'
-ufw allow in on ens19 to any port 53 comment 'DNS'
-ufw allow in on ens19 to any port 67 proto udp comment 'DHCP'
+ufw allow in on "$WAN_IF" to any port "$SSH_PORT" proto tcp comment 'SSH Admin'
+ufw allow in on "$LAN_IF" to any port 53 comment 'BIND9 DNS'
+ufw allow in on "$LAN_IF" to any port 67 proto udp comment 'Kea DHCPv4'
 ufw --force enable
 
-# Step 5: Restart & Enable Services
-echo "--> Starting services..."
-systemctl restart named && systemctl enable named
-systemctl restart kea-dhcp4-server && systemctl enable kea-dhcp4-server
+systemctl enable --now named
+systemctl restart named
+systemctl enable --now kea-dhcp4-server
+systemctl restart kea-dhcp4-server
+systemctl enable ssh
+systemctl restart ssh
 
-echo "=== Deployment Complete! Run ./scripts/verify_appliance.sh to test ==="
+echo 'Deployment complete. Run sudo scripts/verify_appliance.sh'

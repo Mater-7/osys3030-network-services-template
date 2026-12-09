@@ -1,11 +1,60 @@
-# Web services
+# Web Services Guide
 
-Nginx server-block examples and operational notes for reverse proxying and TLS.
+This directory contains Nginx examples for the `innovate.lab` appliance hosts.
 
-## Deployment notes
+## 1. Included files
 
-- Copy a reviewed server block into `/etc/nginx/sites-available/` and enable it using your distribution's normal mechanism.
-- Replace all example hostnames and upstream addresses with values for your environment.
-- Obtain and renew certificates using your chosen certificate-management process. The TLS paths below are placeholders; do not commit private keys or certificates.
-- Validate configuration with `nginx -t` before reloading Nginx.
-- Keep TLS protocol and cipher settings aligned with current organizational policy and supported clients.
+- [`nginx-site.conf.example`](./nginx-site.conf.example): reviewable HTTP/HTTPS server-block template
+- [`web.innovate.lab`](./web.innovate.lab): web virtual-host content/example
+- [`app.innovate.lab`](./app.innovate.lab): application virtual-host content/example
+
+These files are templates. Replace hostnames, upstream targets, certificate paths, and application paths before production use.
+
+## 2. DNS prerequisites
+
+The appliance zone should contain records pointing to the approved appliance address. For this topology, records may point to `10.115.0.250`, while WAN/DNS results depend on the network design.
+
+```bash
+dig @127.0.0.1 web.innovate.lab +short
+dig @127.0.0.1 app.innovate.lab +short
+```
+
+## 3. Deployment
+
+```bash
+sudo apt update
+sudo apt install -y nginx
+sudo cp nginx-site.conf.example /etc/nginx/sites-available/innovate.lab
+sudo ln -s /etc/nginx/sites-available/innovate.lab /etc/nginx/sites-enabled/innovate.lab
+sudo nginx -t
+sudo systemctl enable --now nginx
+```
+
+If the server block is intended to terminate TLS, install the reviewed certificate and private key outside the repository, set secure permissions, and configure certificate renewal.
+
+```bash
+sudo openssl dhparam -out /etc/ssl/certs/dhparam.pem 2048
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+## 4. Firewall
+
+Allow HTTP/HTTPS only on interfaces and sources that require them:
+
+```bash
+sudo ufw allow in on ens37 to any port 80 proto tcp comment 'Nginx HTTP'
+sudo ufw allow in on ens37 to any port 443 proto tcp comment 'Nginx HTTPS'
+```
+
+## 5. Verification
+
+```bash
+sudo nginx -t
+sudo systemctl status nginx --no-pager
+sudo ss -ltn | grep -E ':(80|443) '
+curl -I http://127.0.0.1/
+curl -I --resolve web.innovate.lab:80:10.115.0.250 http://web.innovate.lab/
+```
+
+Review Nginx access/error logs and remove default server blocks that expose unintended services.
