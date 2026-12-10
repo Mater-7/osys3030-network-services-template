@@ -43,6 +43,7 @@ log() { printf '[deploy] %s\n' "$*"; }
 die() { printf '[deploy] ERROR: %s\n' "$*" >&2; exit 1; }
 
 [[ $EUID -eq 0 ]] || die 'Run as root (sudo).'
+command -v python3 >/dev/null 2>&1 || die 'python3 is required for address/pool validation but was not found.'
 valid_token() { [[ $1 =~ ^[[:alnum:]_.:-]+$ ]]; }
 valid_token "$WAN_IF" || die "Invalid WAN_IF: $WAN_IF"
 valid_token "$LAN_IF" || die "Invalid LAN_IF: $LAN_IF"
@@ -61,7 +62,9 @@ PY
 fi
 
 DNS_ADDRESS="${LAN_ADDRESS%/*}"
-read -r POOL_START POOL_END < <(python3 - "$LAN_ADDRESS" "$LAN_SUBNET" <<'PY'
+# IFS excludes space (set above), so split the two space-separated values explicitly;
+# otherwise POOL_START swallows the whole line and POOL_END stays empty.
+IFS=' ' read -r POOL_START POOL_END < <(python3 - "$LAN_ADDRESS" "$LAN_SUBNET" <<'PY'
 import ipaddress, sys
 try:
     interface = ipaddress.ip_interface(sys.argv[1])
@@ -90,6 +93,7 @@ except ValueError as exc:
     raise SystemExit(1)
 PY
 ) || die 'LAN_ADDRESS/LAN_SUBNET are inconsistent or cannot support the example DHCP pool.'
+[[ -n $POOL_START && -n $POOL_END ]] || die 'Could not determine the example DHCP pool.'
 
 for path in \
   hardening/sshd_config dns/named.conf.options dns/named.conf.local dns/db.innovate.lab \
@@ -103,6 +107,8 @@ This installs/replaces SSH, BIND9, Kea DHCPv4, Nginx vhosts, and UFW/NAT setting
 Keep console/out-of-band access available. SSH TCP/$SSH_PORT on $WAN_IF, source: $SSH_ALLOWED_FROM.
 LAN: $LAN_ADDRESS on $LAN_IF; subnet: $LAN_SUBNET; DHCP pool: $POOL_START-$POOL_END.
 WAN Netplan configuration is left unchanged. Backups will be stored under $BACKUP_ROOT.
+If $WAN_IF uses DHCP, netplan apply can change its address and drop this session;
+run under nohup/screen (or the console) for unattended deployments.
 WARNING
 if ((ASSUME_YES == 0)); then
   [[ -t 0 ]] || die 'Non-interactive invocation requires --yes.'
@@ -137,7 +143,7 @@ log 'Installing required packages.'
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y --no-install-recommends \
-  openssh-server bind9 bind9-utils dnsutils kea-dhcp4-server ufw iptables netplan.io nginx
+  python3 openssh-server bind9 bind9-utils dnsutils kea-dhcp4-server ufw iptables netplan.io nginx
 
 kea_group=''
 if getent group _kea >/dev/null; then kea_group='_kea'
@@ -183,12 +189,29 @@ options {
 BIND
 
 sed -i -E 's/"interfaces"[[:space:]]*:[[:space:]]*\[[^]]*\]/"interfaces": [ "'"$LAN_IF"'" ]/' "$tmpdir/kea-dhcp4.conf"
-sed -i -E 's/"subnet"[[:space:]]*:[[:space:]]*"[^"]+"/"subnet": "'"$LAN_SUBNET"'"/' "$tmpdir/kea-dhcp4.conf"
-sed -i -E 's/"pool"[[:space:]]*:[[:space:]]*"[^"]+"/"pool": "'"$POOL_START' - '$POOL_END'"/' "$tmpdir/kea-dhcp4.conf"
+# Use '|' as the delimiter: LAN_SUBNET is a CIDR and contains '/'.
+sed -i -E 's|"subnet"[[:space:]]*:[[:space:]]*"[^"]+"|"subnet": "'"$LAN_SUBNET"'"|' "$tmpdir/kea-dhcp4.conf"
+sed -i -E 's/"pool"[[:space:]]*:[[:space:]]*"[^"]+"/"pool": "'"$POOL_START"' - '"$POOL_END"'"/' "$tmpdir/kea-dhcp4.conf"
 # Use one appliance DNS address and the actual DNS search suffix for clients.
 sed -i 's/10\.115\.0\.250, 1\.1\.1\.1/'"$DNS_ADDRESS"'/g; s/10\.115\.0\.250/'"$DNS_ADDRESS"'/g' "$tmpdir/kea-dhcp4.conf"
 sed -i -E '/"code"[[:space:]]*:[[:space:]]*15,/,/}/ s/"data"[[:space:]]*:[[:space:]]*"[^"]*"/"data": "innovate.lab"/' "$tmpdir/kea-dhcp4.conf"
 sed -i -E "s#-s[[:space:]]+[0-9.]+/[0-9]+[[:space:]]+-o[[:space:]]+[[:alnum:]_.:-]+#-s $LAN_SUBNET -o $WAN_IF#" "$tmpdir/before.rules"
+# UFW's before.rules also carries the *filter chains and rules the firewall depends
+# on (loopback, established/related, ICMP, ufw-not-local), so merge our NAT block
+# into it instead of overwriting the file with a *nat-only fragment.
+ufw_base="$tmpdir/before.rules.base"
+# cp -L (not -a): /usr/share/ufw/before.rules is a symlink and must be dereferenced.
+if [[ -s /etc/ufw/before.rules ]] && grep -q '^[[:space:]]*\*filter[[:space:]]*$' /etc/ufw/before.rules; then
+  cp -L /etc/ufw/before.rules "$ufw_base"
+elif [[ -s /usr/share/ufw/before.rules ]]; then
+  log 'Existing /etc/ufw/before.rules has no *filter table; using the packaged UFW default.'
+  cp -L /usr/share/ufw/before.rules "$ufw_base"
+else
+  die 'No UFW before.rules containing a *filter table was found to merge into.'
+fi
+# Drop any previously deployed block so re-runs stay idempotent.
+sed -i '/^# BEGIN network-appliance NAT$/,/^# END network-appliance NAT$/d' "$ufw_base"
+cat "$tmpdir/before.rules" "$ufw_base" > "$tmpdir/before.rules.merged"
 # The old zone points ns1 and its aliases at a stale WAN IP and ::1. Use the LAN IP.
 sed -i -E "s/(IN[[:space:]]+A[[:space:]]+)[0-9.]+/\\1$DNS_ADDRESS/" "$tmpdir/db.innovate.lab"
 sed -i -E '/^[[:space:]]*ns1[[:space:]]+IN[[:space:]]+AAAA[[:space:]]/d' "$tmpdir/db.innovate.lab"
@@ -218,7 +241,7 @@ install -o root -g bind -m 0640 "$tmpdir/named.conf.options" /etc/bind/named.con
 install -o root -g bind -m 0640 "$tmpdir/named.conf.local" /etc/bind/named.conf.local
 install -o bind -g bind -m 0640 "$tmpdir/db.innovate.lab" /etc/bind/db.innovate.lab
 install -o root -g "$kea_group" -m 0640 "$tmpdir/kea-dhcp4.conf" /etc/kea/kea-dhcp4.conf
-install -o root -g root -m 0640 "$tmpdir/before.rules" /etc/ufw/before.rules
+install -o root -g root -m 0640 "$tmpdir/before.rules.merged" /etc/ufw/before.rules
 install -o root -g root -m 0600 "$tmpdir/99-network-appliance-lan.yaml" "$NETPLAN_FILE"
 install -o root -g root -m 0644 "$tmpdir/web.innovate.lab" /etc/nginx/sites-available/web.innovate.lab
 install -o root -g root -m 0644 "$tmpdir/app.innovate.lab" /etc/nginx/sites-available/app.innovate.lab
@@ -232,7 +255,12 @@ chown root:root /etc/sysctl.d/99-appliance-forwarding.conf
 chmod 0644 /etc/sysctl.d/99-appliance-forwarding.conf
 
 log 'Validating Netplan, SSH, BIND, Kea, firewall, and Nginx configurations.'
-netplan generate
+# netplan writes /run/systemd/network/*.network as root:systemd-network mode 0640,
+# but systemd-networkd runs as User=systemd-network and cannot read a stricter
+# mode. The umask 077 set above (for backup privacy) would make netplan's output
+# 0600, so networkd gets EACCES, falls back to the initramfs DHCP config and the
+# LAN address is silently never applied. Scope a permissive umask to netplan only.
+( umask 0022; netplan generate )
 /usr/sbin/sshd -t -f /etc/ssh/sshd_config
 /usr/sbin/sshd -t
 named-checkconf -z
@@ -241,8 +269,24 @@ kea-dhcp4 -t /etc/kea/kea-dhcp4.conf
 iptables-restore --test < /etc/ufw/before.rules
 nginx -t
 
-netplan apply
+# Same umask scoping as netplan generate above: apply regenerates the same files.
+( umask 0022; netplan apply )
 sysctl --system >/dev/null
+
+# netplan apply can return before networkd finishes configuring the LAN device.
+# Confirm the address is really in place so a silent failure is not mistaken for
+# a successful deployment (and so services do not bind to a missing address).
+lan_ip="${LAN_ADDRESS%/*}"
+lan_ready=0
+for ((i = 0; i < 30; i++)); do
+  if ip -4 -o addr show dev "$LAN_IF" 2>/dev/null | grep -qF " inet $lan_ip/"; then
+    lan_ready=1
+    break
+  fi
+  sleep 1
+done
+((lan_ready)) || die "LAN address $lan_ip was not applied to $LAN_IF by netplan."
+log "LAN address $lan_ip is configured on $LAN_IF."
 
 # Set routed policy and explicit service allowlist before turning the firewall on.
 ufw default deny incoming
@@ -271,6 +315,13 @@ systemctl restart ssh
 systemctl enable --now nginx
 systemctl reload nginx
 ufw --force enable
+# `ufw enable` is a no-op when the firewall is already active, so reload to make
+# sure a re-run picks up the merged before.rules and any changed allow rules.
+# UFW re-applies before.rules without flushing the nat table, which would stack
+# another identical MASQUERADE on every run; UFW itself adds nothing to
+# POSTROUTING, so clear that chain first to keep re-runs idempotent.
+iptables -t nat -F POSTROUTING
+ufw --force reload
 
 log 'Deployment complete; UFW is enabled.'
 log "LAN: $LAN_ADDRESS on $LAN_IF; DHCP pool: $POOL_START-$POOL_END"

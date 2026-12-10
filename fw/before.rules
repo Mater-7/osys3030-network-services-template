@@ -1,10 +1,12 @@
+# BEGIN network-appliance NAT
 # UFW NAT and forwarding rules for the appliance.
-# deploy_appliance.sh substitutes the deployment's LAN subnet and WAN interface.
-# Keep this NAT block before the standard *filter table.
+# deploy_appliance.sh substitutes the deployment's LAN subnet and WAN interface,
+# then merges this block into /etc/ufw/before.rules ahead of UFW's *filter table.
+# The BEGIN/END markers let re-runs replace the block instead of stacking copies.
+# UFW's package-provided filter table and chains are retained by the deployment
+# script; do not replace them with a partial hand-written filter table.
 *nat
 :POSTROUTING ACCEPT [0:0]
 -A POSTROUTING -s 10.115.0.0/24 -o ens33 -j MASQUERADE
 COMMIT
-
-# UFW's package-provided filter table and chains are retained by the deployment
-# script; do not replace them with a partial hand-written filter table.
+# END network-appliance NAT
