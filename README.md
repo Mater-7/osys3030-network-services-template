@@ -95,6 +95,13 @@ This appliance includes automated deployment and verification scripts located in
   ```bash
   sudo ./scripts/verify_appliance.sh
   ```
+* **Observability proof (SNMPv3 + live rsyslog):**
+  ```bash
+  sudo ./scripts/observability_proof.sh 10.115.0.250
+  ```
+  Reads the SNMPv3 credentials from `/etc/snmp/snmpd.conf`, walks the agent
+  with `snmpwalk -v3 -l authPriv`, then sends a uniquely tagged event to the
+  rsyslog collector and shows it in both `journalctl` and `/var/log/remote`.
 
 `deploy_appliance.sh` installs every service in the table above, including the
 Phase 2 set:
