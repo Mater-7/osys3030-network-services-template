@@ -19,21 +19,33 @@ SSH_PORT="${SSH_PORT:-2222}"
 # Set SSH_ALLOWED_FROM to a management IP/CIDR to restrict SSH ingress.
 SSH_ALLOWED_FROM="${SSH_ALLOWED_FROM:-any}"
 ASSUME_YES=0
+ENABLE_VPN=0
 
 usage() {
   cat <<'USAGE'
-Usage: sudo ./scripts/deploy_appliance.sh [--yes]
+Usage: sudo ./scripts/deploy_appliance.sh [--yes] [--vpn]
 
 Deploys SSH, BIND9, Kea DHCPv4, Nginx web vhosts, and UFW/NAT configuration.
 Environment overrides: WAN_IF, LAN_IF, LAN_SUBNET, LAN_ADDRESS, SSH_PORT,
 SSH_ALLOWED_FROM (default: any source on WAN; preferably set a management CIDR).
-Storage/LVM, SSSD, WireGuard and observability examples are not enabled because
-they require environment-specific credentials, devices, secrets or policy review.
+Storage/LVM, SSSD and observability examples are not enabled because they
+require environment-specific credentials, devices, secrets or policy review.
+
+Options:
+  --yes   Non-interactive: keep the WAN_IF/LAN_IF (and other) defaults instead
+          of prompting. Without it the available network interfaces are listed
+          and you choose the WAN and LAN adapters from that list.
+  --vpn   Also deploy WireGuard from vpn/wg0.conf: install wireguard-tools,
+          write /etc/wireguard/wg0.conf (0600), open its UDP listen port and
+          start wg-quick@wg0. The template ships with a redacted peer key, so
+          an incomplete config is installed but not started, and the remaining
+          steps are printed instead of guessing.
 USAGE
 }
 while (($#)); do
   case "$1" in
     --yes) ASSUME_YES=1 ;;
+    --vpn) ENABLE_VPN=1 ;;
     -h|--help) usage; exit 0 ;;
     *) printf 'Unknown argument: %s\n' "$1" >&2; usage >&2; exit 2 ;;
   esac
@@ -45,6 +57,81 @@ die() { printf '[deploy] ERROR: %s\n' "$*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || die 'Run as root (sudo).'
 command -v python3 >/dev/null 2>&1 || die 'python3 is required for address/pool validation but was not found.'
 valid_token() { [[ $1 =~ ^[[:alnum:]_.:-]+$ ]]; }
+
+# Interactive runs pick the adapters from a live interface listing; --yes keeps
+# the WAN_IF/LAN_IF environment values so automation is unaffected. Must run
+# before the interface existence check below, otherwise a host whose adapters do
+# not match the defaults would be rejected before the operator can choose.
+select_adapters() {
+  local dev reply choice def n label
+  local devs=() picks=()
+  for dev in /sys/class/net/*; do
+    dev="${dev##*/}"
+    [[ $dev == lo ]] && continue
+    devs+=("$dev")
+  done
+  ((${#devs[@]})) || die 'No network interfaces found to choose from.'
+
+  printf '\nAvailable network interfaces:\n'
+  local i=1 mac state addr
+  for dev in "${devs[@]}"; do
+    mac=$(cat "/sys/class/net/$dev/address" 2>/dev/null || true)
+    state=$(cat "/sys/class/net/$dev/operstate" 2>/dev/null || true)
+    addr=$(ip -4 -o addr show dev "$dev" 2>/dev/null | awk '{print $4}' | paste -sd ',' - || true)
+    printf '  [%d] %-12s %-9s %-17s %s\n' "$i" "$dev" "${state:-?}" "${mac:-?}" "${addr:-no IPv4 address}"
+    i=$((i + 1))
+  done
+
+  local labels=('WAN' 'LAN')
+  local defaults=("$WAN_IF" "$LAN_IF")
+  for n in 0 1; do
+    label="${labels[n]}"
+    def="${defaults[n]}"
+    [[ -d "/sys/class/net/$def" ]] || def=''
+    while true; do
+      if [[ -n $def ]]; then
+        read -r -p "$label interface [$def]: " reply || die 'Cancelled.'
+      else
+        read -r -p "$label interface: " reply || die 'Cancelled.'
+      fi
+      # IFS excludes space globally, so trim whatever whitespace was typed.
+      reply="${reply#"${reply%%[![:space:]]*}"}"
+      reply="${reply%"${reply##*[![:space:]]}"}"
+      reply="${reply:-$def}"
+      if [[ -z $reply ]]; then
+        printf 'Please choose an interface.\n' >&2
+        continue
+      fi
+      choice="$reply"
+      if [[ $reply =~ ^[0-9]+$ ]] && ((10#$reply >= 1 && 10#$reply <= ${#devs[@]})); then
+        choice="${devs[10#$reply - 1]}"
+      fi
+      if ! valid_token "$choice" || [[ ! -d "/sys/class/net/$choice" ]]; then
+        printf 'No such network interface: %s (choose a number from the list or a valid name)\n' "$reply" >&2
+        continue
+      fi
+      if [[ $choice == lo ]]; then
+        printf 'Loopback cannot be used as the %s interface.\n' "$label" >&2
+        continue
+      fi
+      if ((n == 1)) && [[ $choice == "${picks[0]}" ]]; then
+        printf 'WAN and LAN must be different interfaces.\n' >&2
+        continue
+      fi
+      picks[n]="$choice"
+      break
+    done
+  done
+  WAN_IF="${picks[0]}"
+  LAN_IF="${picks[1]}"
+  printf '\n'
+}
+
+if ((ASSUME_YES == 0)); then
+  [[ -t 0 ]] || die 'Non-interactive invocation requires --yes.'
+  select_adapters
+fi
+
 valid_token "$WAN_IF" || die "Invalid WAN_IF: $WAN_IF"
 valid_token "$LAN_IF" || die "Invalid LAN_IF: $LAN_IF"
 [[ $WAN_IF != "$LAN_IF" ]] || die 'WAN_IF and LAN_IF must be different.'
@@ -100,6 +187,9 @@ for path in \
   dhcp/kea-dhcp4.conf fw/before.rules web/web.innovate.lab web/app.innovate.lab; do
   [[ -s "$REPO_ROOT/$path" ]] || die "Required configuration is missing or empty: $REPO_ROOT/$path"
 done
+if ((ENABLE_VPN)); then
+  [[ -s "$REPO_ROOT/vpn/wg0.conf" ]] || die "Required configuration is missing or empty: $REPO_ROOT/vpn/wg0.conf"
+fi
 [[ -d "/sys/class/net/$WAN_IF" && -d "/sys/class/net/$LAN_IF" ]] || die "Expected interfaces '$WAN_IF' and '$LAN_IF' must exist."
 
 cat <<WARNING
@@ -110,9 +200,12 @@ WAN Netplan configuration is left unchanged. Backups will be stored under $BACKU
 If $WAN_IF uses DHCP, netplan apply can change its address and drop this session;
 run under nohup/screen (or the console) for unattended deployments.
 WARNING
+if ((ENABLE_VPN)); then
+  printf 'WireGuard: vpn/wg0.conf -> /etc/wireguard/wg0.conf (0600), opened on its UDP ListenPort.\n'
+fi
 if ((ASSUME_YES == 0)); then
   [[ -t 0 ]] || die 'Non-interactive invocation requires --yes.'
-  read -r -p 'Continue? [y/N] ' answer
+  read -r -p 'Continue? [y/N] ' answer || die 'Cancelled.'
   [[ $answer == [yY] || $answer == [yY][eE][sS] ]] || die 'Cancelled.'
 fi
 
@@ -135,15 +228,24 @@ for target in \
   /etc/bind/named.conf.options /etc/bind/named.conf.local /etc/bind/db.innovate.lab \
   /etc/kea/kea-dhcp4.conf /etc/ufw/before.rules /etc/default/ufw \
   /etc/sysctl.d/99-appliance-forwarding.conf "$NETPLAN_FILE" \
+  /etc/wireguard/wg0.conf \
   /etc/nginx/sites-available/web.innovate.lab /etc/nginx/sites-available/app.innovate.lab; do
   backup_file "$target"
 done
 
 log 'Installing required packages.'
 export DEBIAN_FRONTEND=noninteractive
+vpn_pkg=()
+if ((ENABLE_VPN)); then vpn_pkg=(wireguard-tools); fi
 apt-get update
 apt-get install -y --no-install-recommends \
-  python3 openssh-server bind9 bind9-utils dnsutils kea-dhcp4-server ufw iptables netplan.io nginx
+  python3 openssh-server bind9 bind9-utils dnsutils kea-dhcp4-server ufw iptables netplan.io nginx \
+  ${vpn_pkg[@]+"${vpn_pkg[@]}"}
+
+if ((ENABLE_VPN)); then
+  command -v wg >/dev/null 2>&1 || die '--vpn requires wireguard-tools, but wg was not found after install.'
+  command -v wg-quick >/dev/null 2>&1 || die '--vpn requires wireguard-tools, but wg-quick was not found after install.'
+fi
 
 kea_group=''
 if getent group _kea >/dev/null; then kea_group='_kea'
@@ -154,6 +256,10 @@ install -d -o root -g bind -m 0750 /etc/bind /etc/bind/zones
 install -d -o root -g "$kea_group" -m 0750 /etc/kea
 install -d -o root -g root -m 0755 /etc/ssh /etc/ssh/sshd_config.d /etc/ufw /etc/sysctl.d /etc/netplan
 install -d -o www-data -g www-data -m 0755 /var/www/web.innovate.lab/html /var/www/app.innovate.lab/html
+if ((ENABLE_VPN)); then
+  # 0700: wg0.conf below holds the endpoint private key.
+  install -d -o root -g root -m 0700 /etc/wireguard
+fi
 
 tmpdir="$(mktemp -d)"
 trap 'rm -rf -- "$tmpdir"' EXIT
@@ -162,6 +268,40 @@ install -m 0640 "$REPO_ROOT/dns/named.conf.local" "$tmpdir/named.conf.local"
 install -m 0640 "$REPO_ROOT/dns/db.innovate.lab" "$tmpdir/db.innovate.lab"
 install -m 0640 "$REPO_ROOT/dhcp/kea-dhcp4.conf" "$tmpdir/kea-dhcp4.conf"
 install -m 0640 "$REPO_ROOT/fw/before.rules" "$tmpdir/before.rules"
+
+# vpn/wg0.conf is a sanitized template: its PrivateKey is [REDACTED] and must
+# never be committed with a real secret. Fill in this endpoint's own key, which
+# is generated locally, stored 0600 and never echoed to the log.
+vpn_ready=0
+vpn_port=51820
+vpn_conf=''
+if ((ENABLE_VPN)); then
+  install -m 0600 "$REPO_ROOT/vpn/wg0.conf" "$tmpdir/wg0.conf"
+  if grep -q 'PrivateKey[[:space:]]*=[[:space:]]*\[REDACTED\]' "$tmpdir/wg0.conf"; then
+    if [[ ! -s /etc/wireguard/appliance.key ]]; then
+      wg genkey > /etc/wireguard/appliance.key
+      chmod 0600 /etc/wireguard/appliance.key
+    fi
+    vpn_priv="$(< /etc/wireguard/appliance.key)"
+    [[ -n $vpn_priv ]] || die 'The generated WireGuard private key is empty.'
+    sed -i -E "s|(PrivateKey[[:space:]]*=[[:space:]]*)\[REDACTED\]|\1$vpn_priv|" "$tmpdir/wg0.conf"
+  fi
+  # Re-runs keep an operator-filled /etc/wireguard/wg0.conf, so remember which
+  # file ends up installed: the NAT rule below must match that config, not the
+  # template staged in $tmpdir.
+  if [[ -e /etc/wireguard/wg0.conf ]]; then
+    vpn_conf=/etc/wireguard/wg0.conf
+  else
+    vpn_conf="$tmpdir/wg0.conf"
+  fi
+fi
+# A later re-run that omits --vpn still rewrites /etc/ufw/before.rules below.
+# Keep the tunnel's NAT rule for as long as a tunnel config exists, otherwise an
+# active wg0 silently loses internet egress; a stale rule for an unused subnet
+# matches no traffic and is harmless.
+if [[ -z $vpn_conf && -e /etc/wireguard/wg0.conf ]]; then
+  vpn_conf=/etc/wireguard/wg0.conf
+fi
 
 # A first-sorted sshd drop-in overrides distro/cloud-init settings consistently.
 cat > "$tmpdir/00-network-appliance.conf" <<SSH
@@ -196,6 +336,34 @@ sed -i -E 's/"pool"[[:space:]]*:[[:space:]]*"[^"]+"/"pool": "'"$POOL_START"' - '
 sed -i 's/10\.115\.0\.250, 1\.1\.1\.1/'"$DNS_ADDRESS"'/g; s/10\.115\.0\.250/'"$DNS_ADDRESS"'/g' "$tmpdir/kea-dhcp4.conf"
 sed -i -E '/"code"[[:space:]]*:[[:space:]]*15,/,/}/ s/"data"[[:space:]]*:[[:space:]]*"[^"]*"/"data": "innovate.lab"/' "$tmpdir/kea-dhcp4.conf"
 sed -i -E "s#-s[[:space:]]+[0-9.]+/[0-9]+[[:space:]]+-o[[:space:]]+[[:alnum:]_.:-]+#-s $LAN_SUBNET -o $WAN_IF#" "$tmpdir/before.rules"
+# A client with AllowedIPs = 0.0.0.0/0 egresses with its tunnel source address,
+# which upstream routers drop. Masquerade the VPN subnet toward the WAN exactly
+# like the LAN subnet; derive it from the config that will actually be installed
+# so an operator-adjusted Address cannot drift from this rule. Injected before
+# COMMIT (the marker line sits after it) while this file is still just the
+# repository fragment, i.e. exactly once per run before the merge below.
+if [[ -n $vpn_conf ]]; then
+  vpn_net="$(python3 - "$vpn_conf" <<'PY'
+import ipaddress, re, sys
+try:
+    text = open(sys.argv[1]).read()
+except OSError:
+    raise SystemExit(0)
+for value in re.findall(r'^\s*Address\s*=\s*(.+)$', text, re.M):
+    for item in value.split(','):
+        try:
+            net = ipaddress.ip_interface(item.strip()).network
+        except ValueError:
+            continue
+        if net.version == 4:
+            print(net)
+            raise SystemExit(0)
+PY
+)"
+  if [[ -n $vpn_net ]]; then
+    sed -i "/^COMMIT\$/i -A POSTROUTING -s $vpn_net -o $WAN_IF -j MASQUERADE" "$tmpdir/before.rules"
+  fi
+fi
 # UFW's before.rules also carries the *filter chains and rules the firewall depends
 # on (loopback, established/related, ICMP, ufw-not-local), so merge our NAT block
 # into it instead of overwriting the file with a *nat-only fragment.
@@ -248,6 +416,26 @@ install -o root -g root -m 0644 "$tmpdir/app.innovate.lab" /etc/nginx/sites-avai
 ln -sfn /etc/nginx/sites-available/web.innovate.lab /etc/nginx/sites-enabled/web.innovate.lab
 ln -sfn /etc/nginx/sites-available/app.innovate.lab /etc/nginx/sites-enabled/app.innovate.lab
 
+if ((ENABLE_VPN)); then
+  if [[ -e /etc/wireguard/wg0.conf ]]; then
+    # A re-run must not clobber a config the operator has already filled in.
+    log 'Keeping the existing /etc/wireguard/wg0.conf (it contains local secrets).'
+  else
+    install -o root -g root -m 0600 "$tmpdir/wg0.conf" /etc/wireguard/wg0.conf
+  fi
+  chmod 0600 /etc/wireguard/wg0.conf
+  # Anything still redacted is not a usable tunnel: install it, but do not start it.
+  if grep -q '\[REDACTED\]' /etc/wireguard/wg0.conf; then
+    vpn_ready=0
+  else
+    vpn_ready=1
+  fi
+  vpn_port="$(sed -nE 's/^[[:space:]]*ListenPort[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' /etc/wireguard/wg0.conf | head -n 1)"
+  if ! [[ $vpn_port =~ ^[0-9]+$ ]] || ((vpn_port < 1 || vpn_port > 65535)); then
+    vpn_port=51820
+  fi
+fi
+
 cat > /etc/sysctl.d/99-appliance-forwarding.conf <<SYSCTL
 net.ipv4.ip_forward=1
 SYSCTL
@@ -268,6 +456,10 @@ named-checkzone innovate.lab /etc/bind/db.innovate.lab
 kea-dhcp4 -t /etc/kea/kea-dhcp4.conf
 iptables-restore --test < /etc/ufw/before.rules
 nginx -t
+if ((ENABLE_VPN)) && ((vpn_ready)); then
+  # Syntax-checks the installed tunnel config before anything depends on it.
+  wg-quick strip wg0 >/dev/null
+fi
 
 # Same umask scoping as netplan generate above: apply regenerates the same files.
 ( umask 0022; netplan apply )
@@ -301,6 +493,11 @@ ufw allow in on "$LAN_IF" to any port 53 comment 'BIND9 DNS TCP UDP'
 ufw allow in on "$LAN_IF" to any port 67 proto udp comment 'Kea DHCPv4'
 ufw allow in on "$LAN_IF" to any port 80 proto tcp comment 'Nginx web'
 ufw allow in on "$LAN_IF" to any port 8080 proto tcp comment 'Nginx app'
+if ((ENABLE_VPN)); then
+  # Listener on the WAN side plus traffic arriving from the tunnel.
+  ufw allow in on "$WAN_IF" to any port "$vpn_port" proto udp comment 'WireGuard VPN'
+  ufw allow in on wg0 comment 'WireGuard tunnel'
+fi
 
 # Disable socket activation so sshd uses the configured service port.
 if systemctl list-unit-files ssh.socket --no-legend 2>/dev/null | grep -q '^ssh\.socket'; then
@@ -314,6 +511,14 @@ systemctl enable ssh
 systemctl restart ssh
 systemctl enable --now nginx
 systemctl reload nginx
+if ((ENABLE_VPN)) && ((vpn_ready)); then
+  systemctl enable wg-quick@wg0
+  # Do not fail the whole deploy over the tunnel: the rest of the appliance is
+  # already configured and reachable at this point.
+  if ! systemctl restart wg-quick@wg0; then
+    log 'WARNING: wg-quick@wg0 did not start; run: journalctl -u wg-quick@wg0 --no-pager'
+  fi
+fi
 ufw --force enable
 # `ufw enable` is a no-op when the firewall is already active, so reload to make
 # sure a re-run picks up the merged before.rules and any changed allow rules.
@@ -327,5 +532,20 @@ log 'Deployment complete; UFW is enabled.'
 log "LAN: $LAN_ADDRESS on $LAN_IF; DHCP pool: $POOL_START-$POOL_END"
 log "SSH: TCP/$SSH_PORT on $WAN_IF; source: $SSH_ALLOWED_FROM"
 log "DNS ns1.innovate.lab: $DNS_ADDRESS; web ports: TCP/80 and TCP/8080"
+if ((ENABLE_VPN)); then
+  vpn_pub=''
+  if [[ -s /etc/wireguard/appliance.key ]]; then
+    vpn_pub="$(wg pubkey < /etc/wireguard/appliance.key 2>/dev/null || true)"
+  fi
+  if [[ -n $vpn_pub ]]; then
+    log "VPN endpoint public key (register it on the peer): $vpn_pub"
+  fi
+  if ((vpn_ready)); then
+    log "VPN: wg0 is up and listening on UDP/$vpn_port."
+  else
+    log 'VPN: /etc/wireguard/wg0.conf still contains [REDACTED] placeholders; set the peer, then run:'
+    log '  systemctl enable --now wg-quick@wg0 && wg show'
+  fi
+fi
 log "Backup: $backup_dir"
 log 'Run sudo scripts/verify_appliance.sh'
