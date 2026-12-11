@@ -2,6 +2,14 @@
 
 This directory contains Nginx examples for the `innovate.lab` appliance hosts.
 
+> **Automated:** [`scripts/deploy_appliance.sh`](../scripts/deploy_appliance.sh)
+> installs both vhosts, serves minimal landing pages, and terminates HTTPS on
+> TCP 443 with a self-signed certificate for `web.innovate.lab`,
+> `app.innovate.lab` and the appliance addresses
+> (`/etc/ssl/certs/innovate.lab.pem`, private key in `/etc/ssl/private/`, mode
+> 0600, generated on the host). Browsers warn until the certificate is trusted;
+> that is expected for a lab.
+
 ## 1. Included files
 
 - [`nginx-site.conf.example`](./nginx-site.conf.example): reviewable HTTP/HTTPS server-block template

@@ -25,12 +25,18 @@ usage() {
   cat <<'USAGE'
 Usage: sudo ./scripts/deploy_appliance.sh [--yes] [--vpn]
 
-Deploys SSH, BIND9, Kea DHCPv4, Nginx web vhosts, and UFW/NAT configuration.
+Deploys SSH, BIND9, Kea DHCPv4, Nginx web vhosts, UFW/NAT configuration, and
+the Phase 2 services: LVM storage at /srv/storage, the Samba shares, a local
+SSSD directory (user alice), SNMPv3 monitoring, an rsyslog collector on
+TCP/UDP 514, and nginx HTTPS with a self-signed certificate on TCP 443.
 Environment overrides: WAN_IF, LAN_IF, LAN_SUBNET, LAN_ADDRESS, SSH_PORT,
 SSH_ALLOWED_FROM (default: any source on WAN; preferably set a management CIDR),
-VPN_ENDPOINT (default: the WAN IPv4 address plus the tunnel's UDP port).
-Storage/LVM, SSSD and observability examples are not enabled because they
-require environment-specific credentials, devices, secrets or policy review.
+VPN_ENDPOINT (default: the WAN IPv4 address plus the tunnel's UDP port),
+LVM_DEVICE (whole disk to initialise as vg_storage; default: auto-detect an
+unused disk, otherwise a loop-backed image), LVM_LOOP_SIZE (default: 4G).
+Every secret is generated on the target host into a root-only file (Samba
+password, SNMPv3 credentials, TLS private key); none is read from this
+repository, printed to the log, or safe to commit.
 
 Options:
   --yes   Non-interactive: keep the WAN_IF/LAN_IF (and other) defaults instead
@@ -195,7 +201,8 @@ fi
 
 for path in \
   hardening/sshd_config dns/named.conf.options dns/named.conf.local dns/db.innovate.lab \
-  dhcp/kea-dhcp4.conf fw/before.rules web/web.innovate.lab web/app.innovate.lab; do
+  dhcp/kea-dhcp4.conf fw/before.rules web/web.innovate.lab web/app.innovate.lab \
+  storage/smb.conf; do
   [[ -s "$REPO_ROOT/$path" ]] || die "Required configuration is missing or empty: $REPO_ROOT/$path"
 done
 if ((ENABLE_VPN)); then
@@ -203,10 +210,85 @@ if ((ENABLE_VPN)); then
 fi
 [[ -d "/sys/class/net/$WAN_IF" && -d "/sys/class/net/$LAN_IF" ]] || die "Expected interfaces '$WAN_IF' and '$LAN_IF' must exist."
 
+# --- Phase 2 storage planning ------------------------------------------------
+# The appliance exposes two LVM-backed shares. Preference order:
+#   1. an existing vg_storage (from an earlier run or an operator),
+#   2. LVM_DEVICE, when the operator names a disk explicitly,
+#   3. an unused whole disk with no filesystem, partition table or partitions,
+#   4. a loop-backed image, so a lab machine without a spare disk still has
+#      both shares (and verify_appliance.sh still sees a real mount).
+# Anything that already carries data is left strictly alone.
+readonly STORAGE_VG=vg_storage
+STORAGE_STRATEGY=''
+STORAGE_PV=''
+STORAGE_PLAN=''
+LVM_LOOP_SIZE="${LVM_LOOP_SIZE:-4G}"
+[[ $LVM_LOOP_SIZE =~ ^[0-9]+[KMGT]?$ ]] || die "Invalid LVM_LOOP_SIZE: $LVM_LOOP_SIZE"
+
+# Print the first whole disk that is safe to initialise, or return 1.
+find_unused_disk() {
+  local name type dev size
+  # An explicit IFS: the script-wide IFS excludes spaces, which would put the
+  # whole lsblk line into $name and never match the TYPE column.
+  while IFS=$' \t' read -r name type _; do
+    [[ $type == disk ]] || continue
+    dev="/dev/$name"
+    [[ -b $dev ]] || continue
+    # Never touch the disk that backs the root filesystem.
+    if lsblk -sno NAME "$(readlink -f "$(findmnt -n -o SOURCE /)")" 2>/dev/null | grep -qx "$name"; then
+      continue
+    fi
+    # A partition table, a partition or a filesystem all mean "not ours to wipe".
+    [[ -z $(lsblk -no PARTTYPE "$dev" 2>/dev/null | tr -d '[:space:]') ]] || continue
+    [[ -z $(blkid -s PTTYPE -o value "$dev" 2>/dev/null) ]] || continue
+    [[ -z $(blkid -s TYPE -o value "$dev" 2>/dev/null) ]] || continue
+    size="$(blockdev --getsize64 "$dev" 2>/dev/null || printf 0)"
+    [[ $size =~ ^[0-9]+$ ]] || continue
+    ((size >= 1073741824)) || continue
+    printf '%s\n' "$dev"
+    return 0
+  done < <(lsblk -dn -o NAME,TYPE 2>/dev/null)
+  return 1
+}
+
+# Decide (without changing anything) how storage will be provisioned, so the
+# confirmation below can name the exact disk before it is initialised.
+plan_storage() {
+  local dev
+  if vgs "$STORAGE_VG" >/dev/null 2>&1; then
+    STORAGE_STRATEGY=existing
+    STORAGE_PLAN="existing volume group $STORAGE_VG is reused; missing logical volumes are created."
+    return 0
+  fi
+  if [[ -n ${LVM_DEVICE:-} ]]; then
+    [[ -b $LVM_DEVICE ]] || die "LVM_DEVICE is not a block device: $LVM_DEVICE"
+    if [[ -n $(blkid -s TYPE -o value "$LVM_DEVICE" 2>/dev/null) ||
+          -n $(blkid -s PTTYPE -o value "$LVM_DEVICE" 2>/dev/null) ]]; then
+      die "LVM_DEVICE $LVM_DEVICE already holds a filesystem or partition table; wipe it first (wipefs -a $LVM_DEVICE) if that is intended."
+    fi
+    STORAGE_STRATEGY=disk
+    STORAGE_PV="$LVM_DEVICE"
+    STORAGE_PLAN="$LVM_DEVICE is initialised as $STORAGE_VG (named explicitly by LVM_DEVICE)."
+    return 0
+  fi
+  if dev="$(find_unused_disk)"; then
+    STORAGE_STRATEGY=disk
+    STORAGE_PV="$dev"
+    STORAGE_PLAN="$dev is initialised as $STORAGE_VG (unused: no filesystem, partition table or partitions)."
+    return 0
+  fi
+  STORAGE_STRATEGY=loop
+  STORAGE_PV="/var/lib/network-appliance/storage.img"
+  STORAGE_PLAN="no unused disk found: a ${LVM_LOOP_SIZE} loop-backed $STORAGE_VG is created under /var/lib/network-appliance (set LVM_DEVICE to use a real disk)."
+}
+plan_storage
+
 cat <<WARNING
-This installs/replaces SSH, BIND9, Kea DHCPv4, Nginx vhosts, and UFW/NAT settings.
+This installs/replaces SSH, BIND9, Kea DHCPv4, Nginx vhosts, UFW/NAT settings,
+and the Phase 2 services (storage, Samba, SSSD, SNMP, syslog, HTTPS).
 Keep console/out-of-band access available. SSH TCP/$SSH_PORT on $WAN_IF, source: $SSH_ALLOWED_FROM.
 LAN: $LAN_ADDRESS on $LAN_IF; subnet: $LAN_SUBNET; DHCP pool: $POOL_START-$POOL_END.
+Storage: $STORAGE_PLAN
 WAN Netplan configuration is left unchanged. Backups will be stored under $BACKUP_ROOT.
 If $WAN_IF uses DHCP, netplan apply can change its address and drop this session;
 run under nohup/screen (or the console) for unattended deployments.
@@ -241,7 +323,13 @@ for target in \
   /etc/kea/kea-dhcp4.conf /etc/ufw/before.rules /etc/default/ufw \
   /etc/sysctl.d/99-appliance-forwarding.conf "$NETPLAN_FILE" \
   /etc/wireguard/wg0.conf /etc/wireguard/client.key /etc/wireguard/wg0-client.conf \
-  /etc/nginx/sites-available/web.innovate.lab /etc/nginx/sites-available/app.innovate.lab; do
+  /etc/nginx/sites-available/web.innovate.lab /etc/nginx/sites-available/app.innovate.lab \
+  /etc/nginx/sites-available/innovate-lab-ssl.conf \
+  /etc/ssl/private/innovate.lab.key /etc/ssl/certs/innovate.lab.pem \
+  /etc/samba/smb.conf /etc/samba/alice-smb-password \
+  /etc/sssd/sssd.conf /etc/snmp/snmpd.conf \
+  /etc/rsyslog.d/90-network-appliance-collector.conf \
+  /etc/nsswitch.conf /etc/fstab; do
   backup_file "$target"
 done
 
@@ -252,6 +340,7 @@ if ((ENABLE_VPN)); then vpn_pkg=(wireguard-tools); fi
 apt-get update
 apt-get install -y --no-install-recommends \
   python3 openssh-server bind9 bind9-utils dnsutils kea-dhcp4-server ufw iptables netplan.io nginx \
+  samba sssd sssd-tools libnss-sss libpam-sss snmpd rsyslog lvm2 openssl \
   ${vpn_pkg[@]+"${vpn_pkg[@]}"}
 
 if ((ENABLE_VPN)); then
@@ -266,8 +355,42 @@ else die 'Kea service group (_kea or kea) was not created.'; fi
 
 install -d -o root -g bind -m 0750 /etc/bind /etc/bind/zones
 install -d -o root -g "$kea_group" -m 0750 /etc/kea
-install -d -o root -g root -m 0755 /etc/ssh /etc/ssh/sshd_config.d /etc/ufw /etc/sysctl.d /etc/netplan
+install -d -o root -g root -m 0755 /etc/ssh /etc/ssh/sshd_config.d /etc/ufw /etc/sysctl.d /etc/netplan \
+  /etc/samba /etc/sssd /etc/snmp /etc/rsyslog.d
+# Never loosen an existing private-key directory; only create one when absent.
+[[ -d /etc/ssl/private ]] || install -d -o root -g root -m 0700 /etc/ssl/private
+install -d -o root -g root -m 0755 /var/www/web.innovate.lab /var/www/app.innovate.lab
 install -d -o www-data -g www-data -m 0755 /var/www/web.innovate.lab/html /var/www/app.innovate.lab/html
+# Minimal landing pages, so the HTTP and HTTPS vhosts answer instead of 404ing
+# an empty document root. Existing content is never overwritten.
+if [[ ! -e /var/www/web.innovate.lab/html/index.html ]]; then
+  cat > /var/www/web.innovate.lab/html/index.html <<'WEBINDEX'
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>web.innovate.lab</title></head>
+<body>
+<h1>OSYS3030 network appliance</h1>
+<p>Served by nginx for <strong>web.innovate.lab</strong>.</p>
+</body>
+</html>
+WEBINDEX
+  chown www-data:www-data /var/www/web.innovate.lab/html/index.html
+  chmod 0644 /var/www/web.innovate.lab/html/index.html
+fi
+if [[ ! -e /var/www/app.innovate.lab/html/index.html ]]; then
+  cat > /var/www/app.innovate.lab/html/index.html <<'APPINDEX'
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>app.innovate.lab</title></head>
+<body>
+<h1>OSYS3030 application vhost</h1>
+<p>Served by nginx for <strong>app.innovate.lab</strong> on TCP/8080.</p>
+</body>
+</html>
+APPINDEX
+  chown www-data:www-data /var/www/app.innovate.lab/html/index.html
+  chmod 0644 /var/www/app.innovate.lab/html/index.html
+fi
 if ((ENABLE_VPN)); then
   # 0700: wg0.conf below holds the endpoint private key.
   install -d -o root -g root -m 0700 /etc/wireguard
@@ -528,6 +651,178 @@ sed -E \
   "$REPO_ROOT/web/app.innovate.lab" > "$tmpdir/app.innovate.lab"
 install -m 0644 "$REPO_ROOT/web/web.innovate.lab" "$tmpdir/web.innovate.lab"
 
+# --- Phase 2: file services, directory, observability and TLS ----------------
+# Every secret below is minted on this host with openssl and written straight
+# to a root-only file: nothing is read from the repository, echoed to the log,
+# or safe to commit.
+
+# $1 -> that many random alphanumeric characters.
+random_secret() {
+  local n="$1" raw
+  raw="$(openssl rand -base64 $((n + 24)) | tr -dc 'A-Za-z0-9')"
+  raw="${raw:0:n}"
+  ((${#raw} == n)) || die 'Could not generate a random secret.'
+  printf '%s' "$raw"
+}
+
+# The directory side is local: alice and the engineers group live in
+# /etc/passwd and /etc/group and are served to NSS by SSSD. No LDAP endpoint
+# is configured, so the lab stays self-contained (storage/sssd.conF remains a
+# template for a real directory server).
+ensure_directory_accounts() {
+  getent group engineers >/dev/null || groupadd engineers
+  if ! getent passwd alice >/dev/null; then
+    useradd --create-home --shell /bin/bash alice
+    log 'Created the local directory account alice.'
+  fi
+  usermod -aG engineers alice
+}
+
+# Provision alice's SMB password once, then keep the stored copy and Samba's
+# database in step on re-runs. The password lives in a root-only file and is
+# never printed.
+ensure_samba_credentials() {
+  local cred=/etc/samba/alice-smb-password pass
+  if [[ -s $cred ]]; then
+    pass="$(< "$cred")"
+  else
+    pass="$(random_secret 20)"
+    printf '%s\n' "$pass" > "$cred"
+    chmod 0600 "$cred"
+    log 'Generated a Samba password for alice (stored in /etc/samba/alice-smb-password, mode 0600).'
+  fi
+  [[ -n $pass ]] || die 'The stored Samba password for alice is empty.'
+  # smbpasswd reads the secret once for an existing account and twice for a
+  # new one; supplying it twice satisfies both without prompting.
+  printf '%s\n%s\n' "$pass" "$pass" | smbpasswd -a -s alice >/dev/null
+}
+
+# Register the sss module *after* files in nsswitch.conf, so a stopped or
+# broken sssd can never break local lookups (root's own included).
+nss_add_sss() {
+  local svc
+  for svc in passwd group; do
+    if grep -qE "^${svc}:[[:space:]]*.*[[:space:]]sss([[:space:]]|$)" /etc/nsswitch.conf; then
+      continue
+    fi
+    if grep -qE "^${svc}:[[:space:]]*files" /etc/nsswitch.conf; then
+      sed -i -E "s|^(${svc}:[[:space:]]*files)|\1 sss|" /etc/nsswitch.conf
+    else
+      log "WARNING: could not add sss to the ${svc} line of /etc/nsswitch.conf."
+    fi
+  done
+}
+
+# Self-signed certificate for the appliance's HTTPS vhost. Regenerated only
+# when it is missing or no longer covers the current addresses, so re-runs do
+# not invalidate a certificate clients have already accepted.
+ensure_tls_cert() {
+  local cert=/etc/ssl/certs/innovate.lab.pem key=/etc/ssl/private/innovate.lab.key
+  local wan_ip='' need=0
+  wan_ip="$(ip -4 -o addr show dev "$WAN_IF" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1)"
+  if [[ -s $cert && -s $key ]]; then
+    openssl x509 -checkhost web.innovate.lab -in "$cert" >/dev/null 2>&1 || need=1
+    openssl x509 -checkhost app.innovate.lab -in "$cert" >/dev/null 2>&1 || need=1
+    openssl x509 -checkip "$DNS_ADDRESS" -in "$cert" >/dev/null 2>&1 || need=1
+  fi
+  if ((need)) || [[ ! -s $cert || ! -s $key ]]; then
+    log 'Generating the self-signed TLS certificate for web.innovate.lab.'
+    openssl req -x509 -newkey rsa:2048 -sha256 -nodes -days 825 \
+      -keyout "$key" -out "$cert" \
+      -subj "/O=OSYS3030 Lab/CN=web.innovate.lab" \
+      -addext "subjectAltName=DNS:innovate.lab,DNS:web.innovate.lab,DNS:app.innovate.lab,DNS:ns1.innovate.lab,DNS:${HOSTNAME:-appliance},IP:127.0.0.1,IP:$DNS_ADDRESS${wan_ip:+,IP:$wan_ip}" \
+      >/dev/null 2>&1 || die 'Could not generate the TLS certificate.'
+    chmod 0600 "$key"
+    chmod 0644 "$cert"
+  fi
+}
+
+# Samba: the repository's smb.conf, normalised for a Windows checkout.
+install -m 0644 "$REPO_ROOT/storage/smb.conf" "$tmpdir/smb.conf"
+sed -i 's/\r$//' "$tmpdir/smb.conf"
+
+# SSSD serving the local passwd/group files through NSS. The proxy provider
+# reads passwd/group directly; authentication stays with the local
+# passwd/shadow pair and Samba, so no PAM target is configured.
+cat > "$tmpdir/sssd.conf" <<'SSSD'
+[sssd]
+services = nss
+domains = local
+
+[domain/local]
+id_provider = proxy
+proxy_lib_name = files
+auth_provider = none
+access_provider = permit
+enumerate = true
+min_id = 0
+max_id = 60000
+SSSD
+
+# SNMPv3 authPriv. Credentials are generated here, stored only in
+# /etc/snmp/snmpd.conf (0640 root:snmp) and never logged.
+snmp_staged=0
+if [[ -s /etc/snmp/snmpd.conf ]] && grep -qE '^[[:space:]]*createUser[[:space:]]' /etc/snmp/snmpd.conf; then
+  log 'Keeping the existing /etc/snmp/snmpd.conf (SNMPv3 credentials already provisioned).'
+else
+  snmp_user='snmpadmin'
+  snmp_auth="$(random_secret 20)"
+  snmp_priv="$(random_secret 20)"
+  cat > "$tmpdir/snmpd.conf" <<EOF
+# Generated by scripts/deploy_appliance.sh. Read-only SNMPv3 (authPriv) access
+# for the management station; the credentials in this file are local secrets.
+agentAddress udp:161
+
+createUser $snmp_user SHA-256 $snmp_auth AES-256 $snmp_priv
+rouser $snmp_user priv
+
+sysLocation  OSYS3030 lab appliance
+sysContact   admin@innovate.lab
+EOF
+  snmp_staged=1
+  log 'Generated SNMPv3 authPriv credentials in /etc/snmp/snmpd.conf (0640 root:snmp).'
+fi
+
+# rsyslog: accept remote logs on TCP/UDP 514. The writer is scoped to a
+# ruleset used only by those listeners, so local logging is untouched.
+cat > "$tmpdir/90-network-appliance-collector.conf" <<'RSYSLOG'
+module(load="imtcp")
+module(load="imudp")
+
+template(name="RemoteLogs" type="string" string="/var/log/remote/%FROMHOST%/%PROGRAMNAME%.log")
+
+ruleset(name="remote_logs") {
+    action(type="omfile" dynaFile="RemoteLogs" createDirs="on")
+}
+
+input(type="imtcp" port="514" ruleset="remote_logs")
+input(type="imudp" port="514" ruleset="remote_logs")
+RSYSLOG
+
+# nginx: terminate TLS for the appliance vhosts with the locally minted
+# certificate written by ensure_tls_cert.
+cat > "$tmpdir/innovate-lab-ssl.conf" <<NGINX
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name web.innovate.lab app.innovate.lab ns1.innovate.lab;
+
+    ssl_certificate     /etc/ssl/certs/innovate.lab.pem;
+    ssl_certificate_key /etc/ssl/private/innovate.lab.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    root /var/www/web.innovate.lab/html;
+    index index.html index.htm;
+
+    access_log /var/log/nginx/ssl_access.log;
+    error_log  /var/log/nginx/ssl_error.log;
+
+    location / {
+        try_files \$uri \$uri/ =404;
+    }
+}
+NGINX
+
 install -o root -g root -m 0600 "$tmpdir/sshd_config" /etc/ssh/sshd_config
 install -o root -g root -m 0600 "$tmpdir/00-network-appliance.conf" "$SSH_DROPIN"
 install -o root -g bind -m 0640 "$tmpdir/named.conf.options" /etc/bind/named.conf.options
@@ -540,6 +835,19 @@ install -o root -g root -m 0644 "$tmpdir/web.innovate.lab" /etc/nginx/sites-avai
 install -o root -g root -m 0644 "$tmpdir/app.innovate.lab" /etc/nginx/sites-available/app.innovate.lab
 ln -sfn /etc/nginx/sites-available/web.innovate.lab /etc/nginx/sites-enabled/web.innovate.lab
 ln -sfn /etc/nginx/sites-available/app.innovate.lab /etc/nginx/sites-enabled/app.innovate.lab
+
+# Phase 2 configuration.
+install -o root -g root -m 0644 "$tmpdir/smb.conf" /etc/samba/smb.conf
+install -o root -g root -m 0600 "$tmpdir/sssd.conf" /etc/sssd/sssd.conf
+if ((snmp_staged)); then
+  # The secret-bearing file is only readable by root and the snmp group.
+  snmp_group='root'
+  getent group Debian-snmp >/dev/null && snmp_group='Debian-snmp'
+  install -o root -g "$snmp_group" -m 0640 "$tmpdir/snmpd.conf" /etc/snmp/snmpd.conf
+fi
+install -o root -g root -m 0644 "$tmpdir/90-network-appliance-collector.conf" /etc/rsyslog.d/90-network-appliance-collector.conf
+install -o root -g root -m 0644 "$tmpdir/innovate-lab-ssl.conf" /etc/nginx/sites-available/innovate-lab-ssl.conf
+ln -sfn /etc/nginx/sites-available/innovate-lab-ssl.conf /etc/nginx/sites-enabled/innovate-lab-ssl.conf
 
 if ((ENABLE_VPN)); then
   if [[ -e /etc/wireguard/wg0.conf ]]; then
@@ -569,6 +877,112 @@ if ((ENABLE_VPN)); then
   fi
 fi
 
+# Add (or refresh) a UUID-based fstab entry and mount it. Re-runs must not
+# stack duplicate lines or remount an already-mounted filesystem.
+ensure_mount() {
+  local dev="$1" mnt="$2" uuid
+  uuid="$(blkid -s UUID -o value "$dev")"
+  [[ -n $uuid ]] || die "The filesystem on $dev has no UUID."
+  if grep -qE "[[:space:]]${mnt}[[:space:]]" /etc/fstab; then
+    sed -i -E "s|^UUID=[^[:space:]]+[[:space:]]+${mnt}[[:space:]].*|UUID=${uuid}\t${mnt}\text4\tdefaults\t0\t2|" /etc/fstab
+  else
+    printf 'UUID=%s\t%s\text4\tdefaults\t0\t2\n' "$uuid" "$mnt" >> /etc/fstab
+  fi
+  if ! mountpoint -q "$mnt"; then
+    mount "$mnt" || die "Could not mount $mnt."
+  fi
+  mountpoint -q "$mnt" || die "$mnt is not mounted."
+}
+
+# Execute the storage plan decided above: volume group, logical volumes,
+# filesystems, fstab entries and mounts. Every step is skipped when it already
+# holds, so a re-run neither reformats nor stacks fstab lines.
+provision_storage() {
+  local vg=$STORAGE_VG
+  local pub_lv="/dev/$vg/lv_public" eng_lv="/dev/$vg/lv_engineering"
+  local img=/var/lib/network-appliance/storage.img
+
+  case $STORAGE_STRATEGY in
+    existing) ;;
+    disk)
+      log "Storage: initialising $STORAGE_PV as volume group $vg."
+      pvcreate -ff -y "$STORAGE_PV"
+      vgcreate "$vg" "$STORAGE_PV"
+      ;;
+    loop)
+      log "Storage: creating the ${LVM_LOOP_SIZE} loop-backed image $img."
+      install -d -o root -g root -m 0700 "$(dirname "$img")"
+      if [[ ! -e $img ]]; then
+        truncate -s "$LVM_LOOP_SIZE" "$img"
+      fi
+      # LVM needs a block device; pvcreate does not accept a plain file here.
+      local loop_dev
+      loop_dev="$(losetup -j "$img" 2>/dev/null | cut -d: -f1 | head -n 1)"
+      [[ -n $loop_dev ]] || loop_dev="$(losetup --find --show "$img")"
+      [[ -b $loop_dev ]] || die "Could not attach a loop device to $img."
+      pvcreate -ff -y "$loop_dev"
+      vgcreate "$vg" "$loop_dev"
+      # fstab mounts the LVs at boot, so re-attach the image and activate the
+      # group before local-fs is mounted; otherwise the shares fail to mount.
+      cat > /etc/systemd/system/network-appliance-storage.service <<UNIT
+[Unit]
+Description=Re-attach the loop-backed storage volume group
+DefaultDependencies=no
+After=systemd-udevd.service
+Before=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'dev=\$(losetup -j $img | cut -d: -f1 | head -n 1); [ -n "\$dev" ] || dev=\$(losetup --find --show $img); vgchange --activate y $vg'
+
+[Install]
+WantedBy=local-fs.target
+UNIT
+      systemctl daemon-reload
+      systemctl enable network-appliance-storage.service >/dev/null
+      ;;
+    *) die "Unknown storage strategy: $STORAGE_STRATEGY" ;;
+  esac
+  vgs "$vg" >/dev/null 2>&1 || die "Volume group $vg is not available after provisioning."
+
+  # A tenth of the group for the public share, everything left for engineering.
+  if ! lvs "$pub_lv" >/dev/null 2>&1; then
+    lvcreate -l '10%VG' -n lv_public "$vg"
+  fi
+  if ! lvs "$eng_lv" >/dev/null 2>&1; then
+    lvcreate -l '100%FREE' -n lv_engineering "$vg"
+  fi
+
+  local lv
+  for lv in "$pub_lv" "$eng_lv"; do
+    [[ -b $lv ]] || die "Expected logical volume $lv is missing."
+    if [[ -z $(blkid -s TYPE -o value "$lv" 2>/dev/null) ]]; then
+      mkfs.ext4 -F -L "${lv##*/}" "$lv" >/dev/null
+    fi
+  done
+
+  install -d -o root -g root -m 0755 /srv/storage /srv/storage/public /srv/storage/engineering
+  ensure_mount "$pub_lv" /srv/storage/public
+  ensure_mount "$eng_lv" /srv/storage/engineering
+  # The mount replaces the directories' ownership, so set it afterwards:
+  # engineering is group-writable for @engineers and public is guest-writable,
+  # exactly as storage/smb.conf declares.
+  chown root:engineers /srv/storage/engineering
+  chmod 0775 /srv/storage/engineering
+  chown root:root /srv/storage/public
+  chmod 0777 /srv/storage/public
+}
+
+# Phase 2 execution. Order matters: alice and the engineers group must exist
+# before the shares are chown'ed, and sssd.conf must be installed before
+# nsswitch.conf starts consulting the sss module.
+ensure_directory_accounts
+ensure_samba_credentials
+provision_storage
+ensure_tls_cert
+nss_add_sss
+
 cat > /etc/sysctl.d/99-appliance-forwarding.conf <<SYSCTL
 net.ipv4.ip_forward=1
 SYSCTL
@@ -589,6 +1003,22 @@ named-checkzone innovate.lab /etc/bind/db.innovate.lab
 kea-dhcp4 -t /etc/kea/kea-dhcp4.conf
 iptables-restore --test < /etc/ufw/before.rules
 nginx -t
+# Phase 2 syntax checks, run against the files that were just installed.
+testparm -s /etc/samba/smb.conf >/dev/null
+sssctl config-check
+# Validates the merged /etc/rsyslog.conf including the collector drop-in.
+rsyslogd -N1 >/dev/null
+if ((snmp_staged)); then
+  # snmpd has no offline config checker, so start a throwaway instance on a
+  # spare loopback port: it either keeps running (config accepted) or exits.
+  snmpd_check="$tmpdir/snmpd-check.conf"
+  sed -E 's/^agentAddress[[:space:]]+udp:161/agentAddress udp:127.0.0.1:1161/' "$tmpdir/snmpd.conf" > "$snmpd_check"
+  check_rc=0
+  timeout 3 snmpd -f -Lo -C -c "$snmpd_check" >/dev/null 2>&1 || check_rc=$?
+  if ((check_rc != 124)); then
+    die 'SNMP configuration was rejected by snmpd (run: snmpd -f -Lo -C -c /etc/snmp/snmpd.conf).'
+  fi
+fi
 if ((ENABLE_VPN)) && ((vpn_ready)); then
   # Syntax-checks the installed tunnel config before anything depends on it.
   wg-quick strip wg0 >/dev/null
@@ -626,6 +1056,11 @@ ufw allow in on "$LAN_IF" to any port 53 comment 'BIND9 DNS TCP UDP'
 ufw allow in on "$LAN_IF" to any port 67 proto udp comment 'Kea DHCPv4'
 ufw allow in on "$LAN_IF" to any port 80 proto tcp comment 'Nginx web'
 ufw allow in on "$LAN_IF" to any port 8080 proto tcp comment 'Nginx app'
+ufw allow in on "$LAN_IF" to any port 443 proto tcp comment 'Nginx HTTPS'
+ufw allow in on "$LAN_IF" to any port 445 proto tcp comment 'Samba SMB'
+ufw allow in on "$LAN_IF" to any port 161 proto udp comment 'SNMP monitoring'
+ufw allow in on "$LAN_IF" to any port 514 proto tcp comment 'Syslog collector TCP'
+ufw allow in on "$LAN_IF" to any port 514 proto udp comment 'Syslog collector UDP'
 if ((ENABLE_VPN)); then
   # Listener on the WAN side plus traffic arriving from the tunnel.
   ufw allow in on "$WAN_IF" to any port "$vpn_port" proto udp comment 'WireGuard VPN'
@@ -644,6 +1079,19 @@ systemctl enable ssh
 systemctl restart ssh
 systemctl enable --now nginx
 systemctl reload nginx
+# These daemons were possibly started by the package install with the
+# distribution defaults, before this run replaced their configuration. Enabling
+# alone would leave the old config loaded, so restart them explicitly: smbd to
+# publish the new shares, sssd to pick up the local-proxy domain, snmpd to
+# accept the freshly generated SNMPv3 user.
+systemctl enable smbd sssd snmpd rsyslog >/dev/null 2>&1
+systemctl restart smbd
+systemctl restart sssd
+# Unconditional: an earlier run may have staged the SNMPv3 user while snmpd
+# was still running the package default, and a restart is harmless otherwise.
+systemctl restart snmpd
+# A restart (not a reload) so the imtcp/imudp listeners are opened.
+systemctl restart rsyslog
 if ((ENABLE_VPN)) && ((vpn_ready)); then
   systemctl enable wg-quick@wg0
   # Do not fail the whole deploy over the tunnel: the rest of the appliance is
@@ -664,7 +1112,13 @@ ufw --force reload
 log 'Deployment complete; UFW is enabled.'
 log "LAN: $LAN_ADDRESS on $LAN_IF; DHCP pool: $POOL_START-$POOL_END"
 log "SSH: TCP/$SSH_PORT on $WAN_IF; source: $SSH_ALLOWED_FROM"
-log "DNS ns1.innovate.lab: $DNS_ADDRESS; web ports: TCP/80 and TCP/8080"
+log "DNS ns1.innovate.lab: $DNS_ADDRESS; web ports: TCP/80, TCP/8080 and TCP/443"
+log "HTTPS: https://web.innovate.lab/ with a self-signed certificate (/etc/ssl/certs/innovate.lab.pem)"
+log "Storage: /srv/storage/public and /srv/storage/engineering on volume group $STORAGE_VG ($STORAGE_STRATEGY)"
+log "Samba: TCP/445, shares [Public] and [Engineering] (@engineers); alice's password is in /etc/samba/alice-smb-password (0600)"
+log 'Directory: SSSD answers NSS from the local accounts; alice is a member of engineers.'
+log 'SNMP: UDP/161, SNMPv3 authPriv user snmpadmin; credentials are in /etc/snmp/snmpd.conf (0640 root:snmp)'
+log 'Syslog: collector on TCP+UDP/514, remote files under /var/log/remote/'
 if ((ENABLE_VPN)); then
   write_windows_client_conf
   vpn_pub=''

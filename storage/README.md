@@ -2,6 +2,12 @@
 
 This directory contains example configuration for LVM-backed storage, Samba shares, and SSSD/LDAP directory authentication.
 
+> **Automated:** [`scripts/deploy_appliance.sh`](../scripts/deploy_appliance.sh)
+> provisions the storage (`vg_storage`, `lv_public`, `lv_engineering`), installs
+> [`smb.conf`](./smb.conf), creates the local `alice` / `engineers` accounts and
+> configures SSSD to serve them through NSS. The manual steps below remain
+> useful as reference for a different topology.
+
 ## 1. Planned storage layout
 
 The repository is a template; adjust device names and UUIDs for the installed appliance.
