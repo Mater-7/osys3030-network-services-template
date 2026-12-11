@@ -1062,8 +1062,12 @@ ufw allow in on "$LAN_IF" to any port 161 proto udp comment 'SNMP monitoring'
 ufw allow in on "$LAN_IF" to any port 514 proto tcp comment 'Syslog collector TCP'
 ufw allow in on "$LAN_IF" to any port 514 proto udp comment 'Syslog collector UDP'
 if ((ENABLE_VPN)); then
-  # Listener on the WAN side plus traffic arriving from the tunnel.
+  # Listener on the WAN side plus traffic arriving from the tunnel. The LAN
+  # rule matters for clients behind the appliance: a LAN host dialling the
+  # appliance's WAN address has its packets delivered locally and they arrive
+  # on the LAN interface, so a WAN-only rule would drop them before wg0.
   ufw allow in on "$WAN_IF" to any port "$vpn_port" proto udp comment 'WireGuard VPN'
+  ufw allow in on "$LAN_IF" to any port "$vpn_port" proto udp comment 'WireGuard VPN (LAN clients)'
   ufw allow in on wg0 comment 'WireGuard tunnel'
 fi
 
