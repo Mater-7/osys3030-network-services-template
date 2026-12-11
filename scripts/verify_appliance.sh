@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Read-only health checks for appliance services configured by deploy_appliance.sh.
+# Read-only health checks for the appliance services (Phase 1 and Phase 2).
 set -uo pipefail
 WAN_IF="${WAN_IF:-ens33}"
 LAN_IF="${LAN_IF:-ens37}"
@@ -52,6 +52,16 @@ dns_resolves_expected_address() {
 ipv4_forwarding_enabled() { [[ $(sysctl -n net.ipv4.ip_forward 2>/dev/null) == 1 ]]; }
 lan_address_present() { ip -4 -o addr show dev "$LAN_IF" | grep -Fq "${LAN_ADDRESS%/*}/"; }
 ssh_effective_port_matches() { sshd -T | awk -v p="$SSH_PORT" '$1=="port" && $2==p {found=1} END{exit !found}'; }
+check_samba_config() { command -v testparm >/dev/null && testparm -s >/dev/null 2>&1; }
+check_sssd_config() { command -v sssctl >/dev/null && sssctl config-check >/dev/null 2>&1; }
+directory_user_resolves() { getent passwd alice >/dev/null 2>&1; }
+syslog_listening() { listening tcp 514 || listening udp 514; }
+engineering_storage_mounted() {
+  # The assignment's literal check (df -h) plus mountpoint, so a path that
+  # merely exists on the root filesystem does not count as mounted storage.
+  df -h /srv/storage/engineering >/dev/null 2>&1 || return 1
+  mountpoint -q /srv/storage/engineering
+}
 
 printf '%s\n' '============================================================' '  Network Appliance Health & Verification' '============================================================'
 check 'Verification settings are valid' valid_settings
@@ -80,11 +90,13 @@ printf '\n%s\n' '--- Nginx web services ---'
 check 'Nginx service is active' check_service nginx
 check 'Nginx configuration syntax' check_nginx_config
 check 'Nginx web vhost listening on TCP port 80' listening tcp 80
+check 'Nginx HTTPS vhost listening on TCP port 443' listening tcp 443
 check 'Nginx app vhost listening on TCP port 8080' listening tcp 8080
 
 printf '\n%s\n' '--- Firewall & Routing ---'
 check 'LAN address is configured' lan_address_present
 check 'UFW firewall is active' ufw_active
+check 'UFW firewall service is active (systemd)' check_service ufw
 check "UFW allows SSH TCP/${SSH_PORT} on ${WAN_IF}" ufw_rule_present "$SSH_PORT" tcp "$WAN_IF"
 check "UFW allows DNS port 53 on ${LAN_IF}" ufw_rule_present 53 '' "$LAN_IF"
 check "UFW allows DHCP UDP/67 on ${LAN_IF}" ufw_rule_present 67 udp "$LAN_IF"
@@ -92,6 +104,31 @@ check "UFW allows HTTP TCP/80 on ${LAN_IF}" ufw_rule_present 80 tcp "$LAN_IF"
 check "UFW allows app TCP/8080 on ${LAN_IF}" ufw_rule_present 8080 tcp "$LAN_IF"
 check 'IPv4 packet forwarding is enabled' ipv4_forwarding_enabled
 check "iptables NAT MASQUERADE for ${LAN_SUBNET} via ${WAN_IF}" nat_masquerade_present
+
+printf '\n%s\n' '--- Samba file services ---'
+check 'Samba service is active' check_service smbd
+check 'Samba configuration syntax (testparm)' check_samba_config
+check 'Samba listening on TCP port 445' listening tcp 445
+
+printf '\n%s\n' '--- Directory services (SSSD / OpenLDAP) ---'
+check 'SSSD service is active' check_service sssd
+check 'SSSD configuration syntax (sssctl)' check_sssd_config
+check 'User alice resolves (getent passwd alice)' directory_user_resolves
+
+printf '\n%s\n' '--- SNMP monitoring ---'
+check 'SNMP service is active' check_service snmpd
+check 'SNMP listening on UDP port 161' listening udp 161
+
+printf '\n%s\n' '--- Syslog collection ---'
+check 'rsyslog service is active' check_service rsyslog
+check 'Syslog listening on TCP or UDP port 514' syslog_listening
+
+printf '\n%s\n' '--- WireGuard VPN ---'
+check 'WireGuard service is active (wg-quick@wg0)' check_service wg-quick@wg0
+check 'WireGuard listening on UDP port 51820' listening udp 51820
+
+printf '\n%s\n' '--- Storage ---'
+check 'LVM storage mounted: df -h /srv/storage/engineering' engineering_storage_mounted
 
 printf '%s\n' '============================================================'
 if ((FAIL_COUNT == 0)); then printf '  %sAll appliance health checks passed.%s\n' "$PASS_COLOR" "$RESET_COLOR"; exit 0; fi

@@ -27,7 +27,8 @@ Usage: sudo ./scripts/deploy_appliance.sh [--yes] [--vpn]
 
 Deploys SSH, BIND9, Kea DHCPv4, Nginx web vhosts, and UFW/NAT configuration.
 Environment overrides: WAN_IF, LAN_IF, LAN_SUBNET, LAN_ADDRESS, SSH_PORT,
-SSH_ALLOWED_FROM (default: any source on WAN; preferably set a management CIDR).
+SSH_ALLOWED_FROM (default: any source on WAN; preferably set a management CIDR),
+VPN_ENDPOINT (default: the WAN IPv4 address plus the tunnel's UDP port).
 Storage/LVM, SSSD and observability examples are not enabled because they
 require environment-specific credentials, devices, secrets or policy review.
 
@@ -35,11 +36,11 @@ Options:
   --yes   Non-interactive: keep the WAN_IF/LAN_IF (and other) defaults instead
           of prompting. Without it the available network interfaces are listed
           and you choose the WAN and LAN adapters from that list.
-  --vpn   Also deploy WireGuard from vpn/wg0.conf: install wireguard-tools,
-          write /etc/wireguard/wg0.conf (0600), open its UDP listen port and
-          start wg-quick@wg0. The template ships with a redacted peer key, so
-          an incomplete config is installed but not started, and the remaining
-          steps are printed instead of guessing.
+  --vpn   Deploy WireGuard from vpn/wg0.conf without prompting: install
+          wireguard-tools, fill locally generated keys into
+          /etc/wireguard/wg0.conf (0600), open its UDP listen port, start
+          wg-quick@wg0, and write /etc/wireguard/wg0-client.conf for a Windows
+          client to import. Interactive runs ask Y/N for this instead.
 USAGE
 }
 while (($#)); do
@@ -182,6 +183,16 @@ PY
 ) || die 'LAN_ADDRESS/LAN_SUBNET are inconsistent or cannot support the example DHCP pool.'
 [[ -n $POOL_START && -n $POOL_END ]] || die 'Could not determine the example DHCP pool.'
 
+# Interactive runs offer WireGuard as part of the normal deploy instead of
+# requiring the --vpn flag. --yes keeps flag-only behaviour so unattended runs
+# never stop for a prompt.
+if ((ASSUME_YES == 0)) && ((ENABLE_VPN == 0)); then
+  read -r -p 'Deploy WireGuard VPN (wg0) and write a Windows client config? [y/N] ' vpn_answer || die 'Cancelled.'
+  if [[ $vpn_answer == [yY] || $vpn_answer == [yY][eE][sS] ]]; then
+    ENABLE_VPN=1
+  fi
+fi
+
 for path in \
   hardening/sshd_config dns/named.conf.options dns/named.conf.local dns/db.innovate.lab \
   dhcp/kea-dhcp4.conf fw/before.rules web/web.innovate.lab web/app.innovate.lab; do
@@ -202,6 +213,7 @@ run under nohup/screen (or the console) for unattended deployments.
 WARNING
 if ((ENABLE_VPN)); then
   printf 'WireGuard: vpn/wg0.conf -> /etc/wireguard/wg0.conf (0600), opened on its UDP ListenPort.\n'
+  printf 'A Windows client config is generated at /etc/wireguard/wg0-client.conf.\n'
 fi
 if ((ASSUME_YES == 0)); then
   [[ -t 0 ]] || die 'Non-interactive invocation requires --yes.'
@@ -228,7 +240,7 @@ for target in \
   /etc/bind/named.conf.options /etc/bind/named.conf.local /etc/bind/db.innovate.lab \
   /etc/kea/kea-dhcp4.conf /etc/ufw/before.rules /etc/default/ufw \
   /etc/sysctl.d/99-appliance-forwarding.conf "$NETPLAN_FILE" \
-  /etc/wireguard/wg0.conf \
+  /etc/wireguard/wg0.conf /etc/wireguard/client.key /etc/wireguard/wg0-client.conf \
   /etc/nginx/sites-available/web.innovate.lab /etc/nginx/sites-available/app.innovate.lab; do
   backup_file "$target"
 done
@@ -269,6 +281,118 @@ install -m 0640 "$REPO_ROOT/dns/db.innovate.lab" "$tmpdir/db.innovate.lab"
 install -m 0640 "$REPO_ROOT/dhcp/kea-dhcp4.conf" "$tmpdir/kea-dhcp4.conf"
 install -m 0640 "$REPO_ROOT/fw/before.rules" "$tmpdir/before.rules"
 
+# --- WireGuard helpers -------------------------------------------------------
+# The template's [REDACTED] placeholders are filled with keys generated on this
+# host, so a Windows client can be provisioned without anyone hand-editing
+# secrets. The endpoint's own key lives in /etc/wireguard/appliance.key and the
+# client's in /etc/wireguard/client.key; neither private key is ever echoed.
+
+# Print the address the Windows peer should use: host+2 of the config's first
+# IPv4 Address, e.g. 10.100.0.2/24. Fails when no usable address is found.
+vpn_client_address() {
+  python3 - "$1" <<'PY'
+import ipaddress, re, sys
+try:
+    text = open(sys.argv[1]).read()
+except OSError:
+    raise SystemExit(1)
+for value in re.findall(r'^\s*Address\s*=\s*(.+)$', text, re.M):
+    for item in value.split(','):
+        try:
+            iface = ipaddress.ip_interface(item.strip())
+        except ValueError:
+            continue
+        if iface.version != 4:
+            continue
+        # First usable host that is not the server's own address.
+        for candidate in iface.network.hosts():
+            if candidate != iface.ip:
+                print('%s/%d' % (candidate, iface.network.prefixlen))
+                raise SystemExit(0)
+raise SystemExit(1)
+PY
+}
+
+# Replace any [REDACTED] placeholders in a wg0 config with locally generated
+# keys and keep the peer's AllowedIPs in step with the client address above, so
+# the server always accepts the source address handed to the Windows client.
+fill_vpn_placeholders() {
+  local file="$1" key client_pub client_ip
+  if grep -q 'PrivateKey[[:space:]]*=[[:space:]]*\[REDACTED\]' "$file"; then
+    if [[ ! -s /etc/wireguard/appliance.key ]]; then
+      wg genkey > /etc/wireguard/appliance.key
+      chmod 0600 /etc/wireguard/appliance.key
+    fi
+    key="$(< /etc/wireguard/appliance.key)"
+    [[ -n $key ]] || die 'The generated WireGuard private key is empty.'
+    sed -i -E "s|(PrivateKey[[:space:]]*=[[:space:]]*)\[REDACTED\]|\1$key|" "$file"
+  fi
+  if grep -q 'PublicKey[[:space:]]*=[[:space:]]*\[REDACTED\]' "$file"; then
+    if [[ ! -s /etc/wireguard/client.key ]]; then
+      wg genkey > /etc/wireguard/client.key
+      chmod 0600 /etc/wireguard/client.key
+    fi
+    key="$(< /etc/wireguard/client.key)"
+    [[ -n $key ]] || die 'The generated WireGuard client private key is empty.'
+    client_pub="$(printf '%s\n' "$key" | wg pubkey)" || die 'Could not derive the WireGuard client public key.'
+    [[ -n $client_pub ]] || die 'Could not derive the WireGuard client public key.'
+    sed -i -E "s|(PublicKey[[:space:]]*=[[:space:]]*)\[REDACTED\]|\1$client_pub|" "$file"
+    client_ip="$(vpn_client_address "$file" || true)"
+    if [[ -n $client_ip ]]; then
+      sed -i -E "s|^[[:space:]]*AllowedIPs[[:space:]]*=.*|AllowedIPs = ${client_ip%/*}/32|" "$file"
+    fi
+  fi
+}
+
+# Build the Windows peer config from the keys and the installed server config.
+# Only written when this host's generated client key is the peer configured in
+# wg0.conf, so an operator-managed tunnel is never paired with a fresh key
+# behind its back. Prints nothing: the file holds the client's private key.
+write_windows_client_conf() {
+  local server_conf=/etc/wireguard/wg0.conf
+  [[ -s $server_conf && -s /etc/wireguard/client.key ]] || return 0
+  local client_priv client_pub server_pub peer_pub client_addr vpn_net_local endpoint wan_ip
+  client_priv="$(< /etc/wireguard/client.key)"
+  client_pub="$(printf '%s\n' "$client_priv" | wg pubkey 2>/dev/null || true)"
+  [[ -n $client_pub ]] || return 0
+  peer_pub="$(sed -nE 's/^[[:space:]]*PublicKey[[:space:]]*=[[:space:]]*//p' "$server_conf" | tr -d '\r' | head -n 1)"
+  [[ $client_pub == "$peer_pub" ]] || return 0
+  server_pub=''
+  if [[ -s /etc/wireguard/appliance.key ]]; then
+    server_pub="$(wg pubkey < /etc/wireguard/appliance.key 2>/dev/null || true)"
+  fi
+  [[ -n $server_pub ]] || return 0
+  client_addr="$(vpn_client_address "$server_conf" || true)"
+  if [[ -z $client_addr ]]; then
+    log 'WARNING: could not derive the client tunnel address; skipping the Windows client config.'
+    return 0
+  fi
+  vpn_net_local="$(python3 - "$client_addr" <<'PY'
+import ipaddress, sys
+print(ipaddress.ip_interface(sys.argv[1]).network)
+PY
+)"
+  endpoint="${VPN_ENDPOINT:-}"
+  if [[ -z $endpoint ]]; then
+    wan_ip="$(ip -4 -o addr show dev "$WAN_IF" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1)"
+    if [[ -n $wan_ip ]]; then endpoint="$wan_ip:$vpn_port"; fi
+  fi
+  {
+    printf '[Interface]\n'
+    printf 'PrivateKey = %s\n' "$client_priv"
+    printf 'Address = %s\n' "$client_addr"
+    printf 'DNS = %s\n' "$DNS_ADDRESS"
+    printf '\n[Peer]\n'
+    printf 'PublicKey = %s\n' "$server_pub"
+    if [[ -n $endpoint ]]; then
+      printf 'Endpoint = %s\n' "$endpoint"
+    fi
+    printf 'AllowedIPs = %s, %s\n' "$vpn_net_local" "$LAN_SUBNET"
+    printf 'PersistentKeepalive = 25\n'
+  } > /etc/wireguard/wg0-client.conf
+  chmod 0600 /etc/wireguard/wg0-client.conf
+}
+
 # vpn/wg0.conf is a sanitized template: its PrivateKey is [REDACTED] and must
 # never be committed with a real secret. Fill in this endpoint's own key, which
 # is generated locally, stored 0600 and never echoed to the log.
@@ -277,15 +401,10 @@ vpn_port=51820
 vpn_conf=''
 if ((ENABLE_VPN)); then
   install -m 0600 "$REPO_ROOT/vpn/wg0.conf" "$tmpdir/wg0.conf"
-  if grep -q 'PrivateKey[[:space:]]*=[[:space:]]*\[REDACTED\]' "$tmpdir/wg0.conf"; then
-    if [[ ! -s /etc/wireguard/appliance.key ]]; then
-      wg genkey > /etc/wireguard/appliance.key
-      chmod 0600 /etc/wireguard/appliance.key
-    fi
-    vpn_priv="$(< /etc/wireguard/appliance.key)"
-    [[ -n $vpn_priv ]] || die 'The generated WireGuard private key is empty.'
-    sed -i -E "s|(PrivateKey[[:space:]]*=[[:space:]]*)\[REDACTED\]|\1$vpn_priv|" "$tmpdir/wg0.conf"
-  fi
+  # A checkout made on Windows (autocrlf) yields CRLF, and WireGuard keeps the
+  # CR as part of key values; normalise before filling secrets in.
+  sed -i 's/\r$//' "$tmpdir/wg0.conf"
+  fill_vpn_placeholders "$tmpdir/wg0.conf"
   # Re-runs keep an operator-filled /etc/wireguard/wg0.conf, so remember which
   # file ends up installed: the NAT rule below must match that config, not the
   # template staged in $tmpdir.
@@ -301,6 +420,30 @@ fi
 # matches no traffic and is harmless.
 if [[ -z $vpn_conf && -e /etc/wireguard/wg0.conf ]]; then
   vpn_conf=/etc/wireguard/wg0.conf
+fi
+# Derive the tunnel's IPv4 subnet from the config that will actually be used.
+# It feeds both the NAT masquerade below and BIND's allow lists: a Windows
+# client points its DNS at the appliance, so queries sourced from the tunnel
+# must be allowed to resolve and recurse or the client silently loses names.
+vpn_net=''
+if [[ -n $vpn_conf ]]; then
+  vpn_net="$(python3 - "$vpn_conf" <<'PY'
+import ipaddress, re, sys
+try:
+    text = open(sys.argv[1]).read()
+except OSError:
+    raise SystemExit(0)
+for value in re.findall(r'^\s*Address\s*=\s*(.+)$', text, re.M):
+    for item in value.split(','):
+        try:
+            net = ipaddress.ip_interface(item.strip()).network
+        except ValueError:
+            continue
+        if net.version == 4:
+            print(net)
+            raise SystemExit(0)
+PY
+)"
 fi
 
 # A first-sorted sshd drop-in overrides distro/cloud-init settings consistently.
@@ -320,10 +463,10 @@ options {
     directory "/var/cache/bind";
     listen-on { 127.0.0.1; $DNS_ADDRESS; };
     listen-on-v6 { none; };
-    allow-query { localhost; $LAN_SUBNET; };
+    allow-query { localhost; $LAN_SUBNET${vpn_net:+; $vpn_net}; };
     recursion yes;
-    allow-recursion { localhost; $LAN_SUBNET; };
-    allow-query-cache { localhost; $LAN_SUBNET; };
+    allow-recursion { localhost; $LAN_SUBNET${vpn_net:+; $vpn_net}; };
+    allow-query-cache { localhost; $LAN_SUBNET${vpn_net:+; $vpn_net}; };
     forwarders { 1.1.1.1; 8.8.8.8; };
 };
 BIND
@@ -338,31 +481,13 @@ sed -i -E '/"code"[[:space:]]*:[[:space:]]*15,/,/}/ s/"data"[[:space:]]*:[[:spac
 sed -i -E "s#-s[[:space:]]+[0-9.]+/[0-9]+[[:space:]]+-o[[:space:]]+[[:alnum:]_.:-]+#-s $LAN_SUBNET -o $WAN_IF#" "$tmpdir/before.rules"
 # A client with AllowedIPs = 0.0.0.0/0 egresses with its tunnel source address,
 # which upstream routers drop. Masquerade the VPN subnet toward the WAN exactly
-# like the LAN subnet; derive it from the config that will actually be installed
-# so an operator-adjusted Address cannot drift from this rule. Injected before
-# COMMIT (the marker line sits after it) while this file is still just the
-# repository fragment, i.e. exactly once per run before the merge below.
-if [[ -n $vpn_conf ]]; then
-  vpn_net="$(python3 - "$vpn_conf" <<'PY'
-import ipaddress, re, sys
-try:
-    text = open(sys.argv[1]).read()
-except OSError:
-    raise SystemExit(0)
-for value in re.findall(r'^\s*Address\s*=\s*(.+)$', text, re.M):
-    for item in value.split(','):
-        try:
-            net = ipaddress.ip_interface(item.strip()).network
-        except ValueError:
-            continue
-        if net.version == 4:
-            print(net)
-            raise SystemExit(0)
-PY
-)"
-  if [[ -n $vpn_net ]]; then
-    sed -i "/^COMMIT\$/i -A POSTROUTING -s $vpn_net -o $WAN_IF -j MASQUERADE" "$tmpdir/before.rules"
-  fi
+# like the LAN subnet; vpn_net was derived above from the config that will
+# actually be installed, so an operator-adjusted Address cannot drift from this
+# rule. Injected before COMMIT (the marker line sits after it) while this file
+# is still just the repository fragment, i.e. exactly once per run before the
+# merge below.
+if [[ -n $vpn_net ]]; then
+  sed -i "/^COMMIT\$/i -A POSTROUTING -s $vpn_net -o $WAN_IF -j MASQUERADE" "$tmpdir/before.rules"
 fi
 # UFW's before.rules also carries the *filter chains and rules the firewall depends
 # on (loopback, established/related, ICMP, ufw-not-local), so merge our NAT block
@@ -418,8 +543,16 @@ ln -sfn /etc/nginx/sites-available/app.innovate.lab /etc/nginx/sites-enabled/app
 
 if ((ENABLE_VPN)); then
   if [[ -e /etc/wireguard/wg0.conf ]]; then
-    # A re-run must not clobber a config the operator has already filled in.
-    log 'Keeping the existing /etc/wireguard/wg0.conf (it contains local secrets).'
+    if grep -q '\[REDACTED\]' /etc/wireguard/wg0.conf; then
+      # A config still carrying placeholders was never usable; fill it in place
+      # so a re-run upgrades it to a working tunnel without losing any other
+      # operator edits (Address, ListenPort, extra peers).
+      log 'Filling [REDACTED] placeholders in the existing /etc/wireguard/wg0.conf.'
+      fill_vpn_placeholders /etc/wireguard/wg0.conf
+    else
+      # A re-run must not clobber a config the operator has already filled in.
+      log 'Keeping the existing /etc/wireguard/wg0.conf (it contains local secrets).'
+    fi
   else
     install -o root -g root -m 0600 "$tmpdir/wg0.conf" /etc/wireguard/wg0.conf
   fi
@@ -533,6 +666,7 @@ log "LAN: $LAN_ADDRESS on $LAN_IF; DHCP pool: $POOL_START-$POOL_END"
 log "SSH: TCP/$SSH_PORT on $WAN_IF; source: $SSH_ALLOWED_FROM"
 log "DNS ns1.innovate.lab: $DNS_ADDRESS; web ports: TCP/80 and TCP/8080"
 if ((ENABLE_VPN)); then
+  write_windows_client_conf
   vpn_pub=''
   if [[ -s /etc/wireguard/appliance.key ]]; then
     vpn_pub="$(wg pubkey < /etc/wireguard/appliance.key 2>/dev/null || true)"
@@ -545,6 +679,13 @@ if ((ENABLE_VPN)); then
   else
     log 'VPN: /etc/wireguard/wg0.conf still contains [REDACTED] placeholders; set the peer, then run:'
     log '  systemctl enable --now wg-quick@wg0 && wg show'
+  fi
+  if [[ -s /etc/wireguard/wg0-client.conf ]]; then
+    log 'VPN: Windows client config written to /etc/wireguard/wg0-client.conf (0600; contains the client private key).'
+    log '  Retrieve it with: sudo cat /etc/wireguard/wg0-client.conf'
+    log '  On Windows: save it as wg0.conf, then import it in the WireGuard app.'
+  elif ((vpn_ready)); then
+    log 'VPN: no Windows client config was written; wg0.conf pairs a peer this script does not manage.'
   fi
 fi
 log "Backup: $backup_dir"
